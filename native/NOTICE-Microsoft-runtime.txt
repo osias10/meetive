@@ -1,0 +1,18 @@
+Microsoft Visual C++ runtime libraries
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+The Microsoft runtime DLLs beside whisper-cli.exe are unmodified x64 release
+DLLs from Microsoft's Microsoft.VCLibs.140.00.UWPDesktop 14.0.33321.0 package.
+They are not covered by the whisper.cpp MIT license.
+
+Source package and SHA-256 are pinned in src/inference/manifest.ts and in the
+packaged artifact.json. Microsoft's winget manifest publishes the same digest:
+https://github.com/microsoft/winget-pkgs/blob/master/manifests/m/Microsoft/VCLibs/Desktop/14/14.0.33321.0/Microsoft.VCLibs.Desktop.14.installer.yaml
+
+Redistribution is subject to Microsoft Software License Terms and the Visual
+Studio Distributable Code list. Distributors must satisfy the applicable Visual
+Studio license. App-local runtime servicing is the distributor's responsibility.
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+https://visualstudio.microsoft.com/license-terms/
+
+No system DLLs are replaced and no machine-wide runtime installer is run.

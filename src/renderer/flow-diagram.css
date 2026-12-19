@@ -1,0 +1,132 @@
+/* 흐름도: colors derive from the app's palette variables so a theme only has to redefine those. */
+.flow-view {
+  --flow-topic: var(--ink);
+  --flow-proposal: var(--amber);
+  --flow-question: var(--red);
+  --flow-decision: var(--green);
+  --flow-hold: var(--muted);
+  --flow-action: var(--blue);
+  --flow-surface: #fff;
+  --flow-header: #f4f6fa;
+  --flow-text: var(--ink);
+  --flow-muted: var(--muted);
+  --flow-edge: #9aa5b5;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 100%;
+}
+.flow-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.flow-legend {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--flow-muted);
+  line-height: 1.5;
+}
+.flow-zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.flow-zoom button {
+  min-width: 26px;
+  height: 26px;
+  border: 1px solid var(--line);
+  background: var(--flow-surface);
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--flow-text);
+  padding: 0 6px;
+}
+.flow-zoom button.selected {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.flow-frame {
+  overflow: auto;
+  min-height: 0;
+}
+.flow-svg {
+  display: block;
+  font-family: inherit;
+}
+.flow-node .flow-box {
+  fill: var(--flow-surface);
+  stroke: var(--flow-kind, var(--flow-muted));
+  stroke-width: 1;
+}
+.flow-node .flow-accent {
+  fill: var(--flow-kind, var(--flow-muted));
+}
+.flow-node.flow-header .flow-box {
+  fill: var(--flow-header);
+}
+.flow-node.flow-other .flow-box {
+  stroke: var(--flow-edge);
+}
+.flow-node.kind-topic { --flow-kind: var(--flow-topic); }
+.flow-node.kind-proposal { --flow-kind: var(--flow-proposal); }
+.flow-node.kind-question { --flow-kind: var(--flow-question); }
+.flow-node.kind-decision { --flow-kind: var(--flow-decision); }
+.flow-node.kind-hold { --flow-kind: var(--flow-hold); }
+.flow-node.kind-action { --flow-kind: var(--flow-action); }
+.flow-node.clickable {
+  cursor: pointer;
+}
+.flow-node.clickable:hover .flow-box,
+.flow-node.clickable:focus-visible .flow-box {
+  stroke-width: 2;
+}
+.flow-node:focus {
+  outline: none;
+}
+.flow-node .flow-kind {
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--flow-kind, var(--flow-muted));
+}
+.flow-node .flow-title {
+  font-size: 12px;
+  fill: var(--flow-text);
+}
+.flow-node .flow-header-title {
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--flow-text);
+}
+.flow-node .flow-meta {
+  font-size: 10px;
+  fill: var(--flow-muted);
+}
+.flow-node .flow-estimated {
+  font-size: 9px;
+  text-anchor: end;
+  fill: var(--flow-muted);
+}
+.flow-edge path {
+  fill: none;
+  stroke: var(--flow-edge);
+  stroke-width: 1.4;
+}
+.flow-edge polygon {
+  fill: var(--flow-edge);
+}
+.flow-edge.supersedes path {
+  stroke-dasharray: 5 4;
+}
+.flow-edge-label rect {
+  fill: var(--flow-surface);
+  stroke: var(--flow-edge);
+  stroke-width: 0.8;
+}
+.flow-edge-label text {
+  font-size: 10px;
+  text-anchor: middle;
+  fill: var(--flow-muted);
+}

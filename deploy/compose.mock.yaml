@@ -1,0 +1,23 @@
+name: meetive-mock-inference
+services:
+  mock:
+    build:
+      context: ../services/server
+      dockerfile: Dockerfile
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      MEETIVE_MOCK: "1"
+      MEETIVE_ROLE: all
+      MEETIVE_API_KEYS: development-only-key-change-me
+      MEETIVE_DASHBOARD_USER: admin
+      MEETIVE_DASHBOARD_PASSWORD: development-only-password-change-me
+      MEETIVE_DASHBOARD_COOKIE_SECURE: "0"
+    read_only: true
+    tmpfs: ["/tmp:size=67108864,mode=1777"]
+    logging:
+      driver: none
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3

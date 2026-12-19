@@ -1,0 +1,249 @@
+/* Minutes change history (회의 노트 > 변경 이력) and read-only/diff note cards. */
+.history-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 18px;
+  border-bottom: 1px solid #f1f3f7;
+  flex-shrink: 0;
+}
+.history-toolbar .history-mode {
+  padding: 0;
+  border-bottom: 0;
+}
+.history-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #596d88;
+}
+.history-title svg {
+  color: #8198bb;
+}
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.history-entry {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  text-align: left;
+  background: #fff;
+  border: 1px solid #e9edf3;
+  border-radius: 7px;
+  padding: 11px 14px;
+  cursor: pointer;
+  position: relative;
+  color: inherit;
+  font: inherit;
+}
+.history-entry:hover:not(:disabled) {
+  border-color: #c9d8ef;
+  background: #fbfcff;
+}
+.history-entry:disabled {
+  cursor: default;
+}
+.history-entry .spinner {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+}
+.history-entry-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 13px;
+  color: #334155;
+}
+.history-entry-heading .small-badge {
+  font-size: 11px;
+}
+.history-current {
+  font-size: 11px;
+  font-weight: 600;
+  color: #365f9e;
+  background: #edf3ff;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+.history-time {
+  margin-left: auto;
+  font-size: 12px;
+  color: #728198;
+}
+.history-counts,
+.history-approved {
+  font-size: 12px;
+  color: #64748b;
+}
+.history-approved {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--green);
+}
+.history-note,
+.history-empty {
+  font-size: 12px;
+  line-height: 1.7;
+  color: #8490a2;
+  margin-top: 14px;
+}
+.history-empty {
+  margin: 4px 0 14px;
+}
+.history-version-info {
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px dashed #e4e9f0;
+}
+.history-version-info p {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #728198;
+}
+.history-diff-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 16px;
+  font-size: 12px;
+  color: #64748b;
+}
+.history-diff-summary > span {
+  border-radius: 4px;
+  padding: 3px 7px;
+  background: #f1f4f8;
+}
+.history-diff-summary > small {
+  margin-left: auto;
+  font-size: 11px;
+  color: #8490a2;
+}
+.history-diff-summary .diff-added {
+  background: #e8f5ef;
+  color: #2f7a5f;
+}
+.history-diff-summary .diff-removed {
+  background: #fdecee;
+  color: #b4434b;
+}
+.history-diff-summary .diff-changed {
+  background: #fdf4e3;
+  color: #8f6420;
+}
+
+/* Diff highlighting on note cards */
+.note-card.diff-added {
+  border-color: #b7dfcc;
+  background: #f6fcf9;
+}
+.note-card.diff-removed {
+  border-color: #f0c4c8;
+  background: #fff8f8;
+}
+.note-card.diff-removed h4 {
+  text-decoration: line-through;
+  text-decoration-color: #d58b91;
+}
+.note-card.diff-changed {
+  border-color: #ecd7ad;
+  background: #fffcf5;
+}
+.diff-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 4px;
+  padding: 2px 6px;
+  margin-top: 4px;
+}
+.diff-badge-added {
+  background: #e8f5ef;
+  color: #2f7a5f;
+}
+.diff-badge-removed {
+  background: #fdecee;
+  color: #b4434b;
+}
+.diff-badge-changed {
+  background: #fdf4e3;
+  color: #8f6420;
+}
+.diff-fields {
+  margin: 10px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.diff-fields > div {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.diff-fields dt {
+  flex: 0 0 34px;
+  color: #8490a2;
+}
+.diff-fields dd {
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.diff-fields dd svg {
+  color: #a2adbd;
+  flex-shrink: 0;
+}
+.diff-fields del {
+  color: #b4434b;
+  background: #fdecee;
+  border-radius: 3px;
+  padding: 0 4px;
+  white-space: pre-wrap;
+}
+.diff-fields ins {
+  color: #2f7a5f;
+  background: #e8f5ef;
+  border-radius: 3px;
+  padding: 0 4px;
+  text-decoration: none;
+  white-space: pre-wrap;
+}
+.evidence-chips > .evidence-missing {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: #a2adbd;
+  background: #f6f7f9;
+  padding: 5px 7px;
+  border-radius: 3px;
+}
+.panel-heading .icon-button.is-active {
+  color: #365f9e;
+  background: #edf3ff;
+}
+.output-options {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 24px 4px;
+}

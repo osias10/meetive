@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meetive-inference"
+version = "0.1.0"
+description = "Memory-only inference services for the Meetive desktop application"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi==0.136.3",
+  "pydantic==2.14.0",
+  "httpx==0.28.1",
+  "uvicorn==0.54.0",
+  "websockets==17.2",
+  "tzdata==2026.5",
+]
+
+[project.optional-dependencies]
+stt = ["faster-whisper==1.2.1", "ctranslate2==4.8.2", "numpy==2.5.3"]
+test = ["pytest==9.1.1", "pytest-asyncio==1.4.0", "numpy==2.5.3"]
+
+[project.scripts]
+meetive-inference = "meeting_server.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["meeting_server*"]
+
+[tool.setuptools.package-data]
+meeting_server = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

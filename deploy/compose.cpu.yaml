@@ -1,0 +1,106 @@
+name: meetive-inference-cpu
+
+x-common: &common
+  read_only: true
+  restart: "on-failure:3"
+  stop_grace_period: 120s
+  logging:
+    driver: none
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  ulimits:
+    core: 0
+  tmpfs:
+    - /tmp:size=134217728,mode=1777
+    - /run:size=16777216,mode=1777
+  networks: [backend]
+
+x-server-build: &server-build
+  context: ../services/server
+  dockerfile: Dockerfile
+  args:
+    PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.12.12-slim-bookworm}
+
+x-healthcheck: &healthcheck
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)"]
+  interval: 10s
+  timeout: 6s
+  retries: 3
+
+services:
+  tls:
+    <<: *common
+    image: ${NGINX_IMAGE:-nginx:1.28.0-alpine}
+    user: "101:101"
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    ports: ["${MEETIVE_TLS_PORT:-443}:8443"]
+    networks: [frontend, backend]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./tls:/etc/nginx/tls:ro
+    depends_on: [gateway]
+
+  gateway:
+    <<: *common
+    build: *server-build
+    environment:
+      MEETIVE_ROLE: gateway
+      MEETIVE_API_KEYS_FILE: /run/secrets/client_keys
+      MEETIVE_INTERNAL_KEY_FILE: /run/secrets/internal_key
+      MEETIVE_DASHBOARD_USER: ${MEETIVE_DASHBOARD_USER:?Set the dashboard username}
+      MEETIVE_DASHBOARD_PASSWORD_FILE: /run/secrets/dashboard_password
+      STT_BASE_URL: http://stt:8000
+      SUMMARY_BASE_URL: http://summary:8000
+    secrets: [client_keys, internal_key, dashboard_password]
+    healthcheck: *healthcheck
+
+  stt:
+    <<: *common
+    build: *server-build
+    environment:
+      MEETIVE_ROLE: stt
+      MEETIVE_API_KEYS_FILE: /run/secrets/internal_key
+      WHISPER_BASE_URL: ${WHISPER_BASE_URL:?Set the external Whisper API base URL}
+      WHISPER_API_KEY_FILE: /run/secrets/whisper_key
+      STT_MODEL_NAME: ${WHISPER_MODEL:-whisper-1}
+      STT_MODEL_REVISION: ${STT_MODEL_REVISION:-}
+    secrets: [internal_key, whisper_key]
+    networks: [backend, inference-egress]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    healthcheck: *healthcheck
+
+  summary:
+    <<: *common
+    build: *server-build
+    environment:
+      MEETIVE_ROLE: summary
+      MEETIVE_OWN_VLLM: "0"
+      MEETIVE_API_KEYS_FILE: /run/secrets/internal_key
+      LLM_BASE_URL: ${LLM_BASE_URL:?Set the external LLM API base URL}
+      LLM_API_KEY_FILE: /run/secrets/llm_key
+      LLM_TOKENIZE: ${LLM_TOKENIZE:-0}
+      SUMMARY_MODEL_NAME: ${LLM_MODEL:?Set the model served by the external LLM}
+      SUMMARY_MODEL_REVISION: ${SUMMARY_MODEL_REVISION:-}
+    secrets: [internal_key, llm_key]
+    networks: [backend, inference-egress]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    healthcheck: *healthcheck
+
+networks:
+  frontend: {}
+  backend:
+    internal: true
+  inference-egress: {}
+
+secrets:
+  dashboard_password:
+    file: ./secrets/dashboard_password.txt
+  client_keys:
+    file: ./secrets/client_keys.txt
+  internal_key:
+    file: ./secrets/internal_key.txt
+  whisper_key:
+    file: ./secrets/whisper_key.txt
+  llm_key:
+    file: ./secrets/llm_key.txt

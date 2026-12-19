@@ -1,0 +1,115 @@
+.local-compute-settings {
+  margin: 18px 0 22px;
+  padding: 18px;
+  border: 1px solid #e4e9ef;
+  border-radius: 8px;
+  background: #f9fbfe;
+}
+.compute-heading,
+.compute-current,
+.compute-actions,
+.compute-diagnostic-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.compute-heading {
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.compute-heading h3 {
+  font-size: 14px;
+  color: #42556e;
+}
+.local-compute-settings .field-label {
+  font-size: 12px;
+}
+.local-compute-settings select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 39px;
+  margin-top: 7px;
+  padding: 0 10px;
+  border: 1px solid #e0e6ef;
+  border-radius: 6px;
+  background: white;
+  font-size: 12px;
+}
+.compute-current {
+  margin-top: 13px;
+  font-size: 12px;
+  color: #536a83;
+  overflow-wrap: anywhere;
+}
+.compute-backend {
+  margin-left: 8px;
+  font-size: 11px;
+  color: #79899e;
+}
+.compute-reason,
+.compute-help {
+  margin-top: 10px;
+  font-size: 11px;
+  line-height: 1.8;
+  color: #718198;
+  overflow-wrap: anywhere;
+}
+.compute-reason {
+  color: #94643d;
+}
+.compute-actions {
+  margin-top: 14px;
+}
+.local-compute-settings .button {
+  font-size: 11px;
+}
+.compute-diagnostic {
+  margin-top: 17px;
+  padding-top: 15px;
+  border-top: 1px solid #e1e7ef;
+  font-size: 12px;
+  color: #52657e;
+}
+.compute-diagnostic-heading {
+  justify-content: space-between;
+}
+.compute-diagnostic-heading > span {
+  color: #8b6a48;
+  font-size: 11px;
+}
+.compute-diagnostic > p {
+  margin-top: 9px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.compute-diagnostic dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 13px;
+}
+.compute-diagnostic dt {
+  font-size: 10px;
+  color: #738398;
+}
+.compute-diagnostic dd {
+  margin: 4px 0 0;
+  font-size: 16px;
+  color: #42556e;
+}
+.compute-diagnostic-message {
+  color: #388068;
+}
+.compute-diagnostic-message.failed {
+  color: #a66542;
+}
+.compute-diagnostic details {
+  margin-top: 10px;
+  font-size: 11px;
+}
+.compute-diagnostic details p {
+  margin-top: 8px;
+  line-height: 1.8;
+}

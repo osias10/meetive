@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>서버 현황 · Meetive</title>
+    <link rel="stylesheet" href="/dashboard/style.css" />
+    <script src="/dashboard/app.js" defer></script>
+  </head>
+  <body>
+    <aside class="sidebar">
+      <a class="brand" href="/dashboard" aria-label="Meetive 대시보드"
+        ><span class="brand-mark">m</span>meetive<span class="brand-dot"
+          >.</span
+        ></a
+      >
+      <div class="workspace-label">SERVER CONSOLE</div>
+      <nav aria-label="대시보드">
+        <a href="/dashboard" class="nav-item" aria-current="page"
+          ><span class="nav-icon">▦</span>서버 현황<span class="nav-dot"></span
+        ></a>
+      </nav>
+      <div class="sidebar-bottom">
+        <span class="small-mark">m</span>
+        <div>Meetive 서버<span>음성 인식과 회의 요약</span></div>
+      </div>
+    </aside>
+    <main>
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">WORKSPACE / OVERVIEW</p>
+          <h1>서버 현황</h1>
+          <p class="subtitle">
+            음성 인식과 요약 서비스의 현재 상태를 확인하세요.
+          </p>
+        </div>
+        <div class="toolbar" id="toolbar" hidden>
+          <button class="button secondary" id="refresh" type="button">
+            <span aria-hidden="true">↻</span> 새로고침
+          </button>
+          <button class="button quiet" id="logout" type="button">
+            연결 해제
+          </button>
+        </div>
+      </header>
+
+      <section class="auth-card" id="auth" aria-labelledby="auth-title">
+        <div class="auth-icon" aria-hidden="true">↗</div>
+        <p class="eyebrow">CONNECT TO MEETIVE</p>
+        <h2 id="auth-title">서버 대시보드 로그인</h2>
+        <p class="auth-description">
+          관리자 아이디와 비밀번호로<br />서비스 상태를 확인하세요.
+        </p>
+        <form id="login">
+          <label for="username">아이디</label>
+          <input
+            id="username"
+            type="text"
+            autocomplete="username"
+            spellcheck="false"
+            required
+            maxlength="64"
+            placeholder="아이디 입력"
+          />
+          <label for="password">비밀번호</label>
+          <input
+            id="password"
+            type="password"
+            autocomplete="current-password"
+            required
+            maxlength="1024"
+            placeholder="비밀번호 입력"
+            aria-describedby="login-help"
+          />
+          <button class="button primary" id="connect" type="submit">
+            로그인 <span aria-hidden="true">→</span>
+          </button>
+        </form>
+        <p id="login-help" class="help">
+          대시보드 전용 계정입니다. 데스크톱 앱의 API 키와는 별도로 설정합니다.
+        </p>
+      </section>
+      <div class="notice error" id="error" role="alert" hidden></div>
+
+      <div id="dashboard" hidden>
+        <section
+          class="health-banner"
+          id="health-banner"
+          aria-label="전체 서비스 상태"
+        >
+          <div class="health-message">
+            <span class="status-light" id="overall-light"></span>
+            <div>
+              <strong id="overall-title">상태 확인 중</strong>
+              <p id="overall-detail"></p>
+            </div>
+          </div>
+          <div class="health-meta">
+            <span id="role" class="tag"></span
+            ><span id="mock" class="tag amber" hidden>모의 서버</span
+            ><span class="live-label"><span></span>5초마다 갱신</span>
+          </div>
+        </section>
+
+        <section class="metrics-grid" aria-label="전체 처리 현황">
+          <article class="metric-card">
+            <span class="metric-label">현재 요청</span
+            ><strong
+              ><span id="total-active">—</span
+              ><small id="total-capacity"></small></strong
+            ><span class="metric-hint">수신 또는 처리 중</span>
+          </article>
+          <article class="metric-card">
+            <span class="metric-label">완료된 요청</span
+            ><strong id="total-completed">—</strong
+            ><span class="metric-hint">각 서비스 시작 이후</span>
+          </article>
+          <article class="metric-card">
+            <span class="metric-label">실패한 요청</span
+            ><strong id="total-failed">—</strong
+            ><span class="metric-hint">추론 및 결과 검증 실패</span>
+          </article>
+          <article class="metric-card">
+            <span class="metric-label">서버 가동 시간</span
+            ><strong class="uptime-value" id="uptime">—</strong
+            ><span class="metric-hint" id="started-at">—</span>
+          </article>
+        </section>
+
+        <section aria-labelledby="services-title">
+          <div class="section-heading">
+            <h2 id="services-title">추론 서비스 <span>02</span></h2>
+            <span class="section-caption">준비 상태 · 최근 요청 결과</span>
+          </div>
+          <div class="services-grid" id="services"></div>
+        </section>
+
+        <section class="activity-panel" aria-labelledby="activity-title">
+          <div class="section-heading">
+            <h2 id="activity-title">최근 처리</h2>
+            <span class="section-caption">서비스별 마지막 완료 요청</span>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">서비스</th>
+                  <th scope="col">결과</th>
+                  <th scope="col">처리 시간</th>
+                  <th scope="col">완료 시각</th>
+                  <th scope="col">오류 코드</th>
+                </tr>
+              </thead>
+              <tbody id="recent"></tbody>
+            </table>
+          </div>
+          <p class="panel-note">
+            통계는 서비스 재시작 시 초기화됩니다. 회의 내용과 요청 식별자는
+            표시하지 않습니다.
+          </p>
+        </section>
+        <footer class="page-footer">
+          <span>외부 API의 상태는 최근 실제 추론 결과로 확인합니다.</span
+          ><span id="updated-at">—</span>
+        </footer>
+      </div>
+    </main>
+
+    <template id="service-template">
+      <article class="service-card">
+        <div class="service-top">
+          <div class="service-heading">
+            <span class="service-icon" aria-hidden="true"></span>
+            <div>
+              <h3 data-field="name"></h3>
+              <p data-field="caption"></p>
+            </div>
+          </div>
+          <span class="tag" data-field="mode"></span>
+        </div>
+        <div class="service-status">
+          <span class="status-light" data-field="light"></span
+          ><strong data-field="state"></strong>
+        </div>
+        <p class="service-description" data-field="description"></p>
+        <dl class="connection-details">
+          <div>
+            <dt>모델</dt>
+            <dd data-field="model"></dd>
+          </div>
+          <div>
+            <dt>연결 주소</dt>
+            <dd class="endpoint" data-field="endpoint"></dd>
+          </div>
+          <div>
+            <dt>모델 버전</dt>
+            <dd data-field="revision"></dd>
+          </div>
+        </dl>
+        <div class="capacity-header">
+          <span>동시 요청</span><strong data-field="capacity"></strong>
+        </div>
+        <progress
+          data-field="progress"
+          max="1"
+          value="0"
+          aria-label="동시 요청 사용량"
+        ></progress>
+        <div class="service-stats">
+          <div>
+            <span>평균 처리 시간</span><strong data-field="average"></strong>
+          </div>
+          <div><span>혼잡 거절</span><strong data-field="busy"></strong></div>
+          <div>
+            <span>중복 거절</span><strong data-field="duplicates"></strong>
+          </div>
+        </div>
+        <div class="service-foot">
+          <span data-field="running"></span><span data-field="count"></span>
+        </div>
+      </article>
+    </template>
+  </body>
+</html>

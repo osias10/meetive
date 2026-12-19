@@ -1,0 +1,573 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { MeetingStore } from "../src/core/store.ts";
+import { normalizeWhisperJson } from "../src/inference/local.ts";
+import { exportBundle, importBundle } from "../src/core/bundle.ts";
+import type { SttResult, SummaryResult } from "../src/shared/contracts.ts";
+
+const fixtures: { root: string; store: MeetingStore }[] = [];
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), "meetive-test-"));
+  const store = new MeetingStore(join(root, "meeting"), {
+    title: "회고",
+    stt_mode: "local",
+    auto_summary: true,
+    glossary: [],
+  });
+  fixtures.push({ root, store });
+  return { root, store };
+}
+function capture(store: MeetingStore, seconds = 2) {
+  const sid = store.start();
+  for (let i = 0; i < seconds * 2; i++) {
+    const pcm = Buffer.alloc(16000);
+    for (let j = 0; j < 8000; j++)
+      pcm.writeInt16LE(Math.round(2000 * Math.sin(j * 0.2)), j * 2);
+    store.append(sid, pcm);
+  }
+  store.stop(sid);
+  return sid;
+}
+function recognize(
+  store: MeetingStore,
+  text = "금요일까지 보고서를 작성합니다.",
+) {
+  const task = store.claimUnit()!;
+  assert.ok(task);
+  const result: SttResult = {
+    type: "result",
+    job_id: task.request.job_id,
+    attempt_generation: task.request.attempt_generation,
+    segments: [
+      {
+        start_sample: task.request.owned_start_sample,
+        end_sample: task.request.owned_end_sample,
+        text,
+        timing_precision_ms: 100,
+      },
+    ],
+    model_info: { engine: "test", model: "test", revision: "test" },
+  };
+  assert.equal(store.acceptStt(task.request, result), true);
+  return { task, result };
+}
+function summary(store: MeetingStore, final = false) {
+  store.requestSummary(final);
+  const task = store.prepareSummary()!;
+  assert.ok(task);
+  const first = task.request.segments[0];
+  const result: SummaryResult = {
+    changes: first
+      ? [
+          {
+            op: "add",
+            kind: "action",
+            state: "proposed",
+            title: "보고서 작성",
+            detail: "금요일까지 작성",
+            assignee_text: null,
+            due_text: "금요일",
+            due_at: null,
+            evidence: [{ segment_id: first.id, revision: first.revision }],
+          },
+        ]
+      : [],
+    model_info: { engine: "test", model: "test", revision: "test" },
+  };
+  return { task, result };
+}
+
+test("durable WAV, exactly-once final result and evidence playback", () => {
+  const { store } = setup();
+  capture(store);
+  const { task, result } = recognize(store);
+  assert.equal(store.acceptStt(task.request, result), false);
+  assert.equal(store.detail().segments.length, 1);
+  assert.equal(store.meeting.pending_units, 0);
+  const clip = store.audioClip(store.detail().segments[0].id);
+  assert.equal(clip.toString("ascii", 0, 4), "RIFF");
+  assert.equal(clip.length, 44 + 64000);
+  assert.ok(
+    readdirSync(join(store.directory, "audio")).some((x) => x.endsWith(".wav")),
+  );
+});
+test("old generation cannot commit after restart", () => {
+  const { root, store } = setup();
+  capture(store);
+  const task = store.claimUnit()!;
+  store.close();
+  const reopened = new MeetingStore(join(root, "meeting"));
+  reopened.recover();
+  const stale: SttResult = {
+    type: "result",
+    job_id: task.request.job_id,
+    attempt_generation: task.request.attempt_generation,
+    segments: [],
+    model_info: { engine: "test", model: "test", revision: "test" },
+  };
+  assert.equal(reopened.acceptStt(task.request, stale), false);
+  assert.ok(reopened.claimUnit());
+  reopened.close();
+});
+test("source edit during summary rejects stale response", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const { task, result } = summary(store);
+  const segment = store.detail().segments[0];
+  store.editSegment(segment.id, 1, "금요일에는 작성하지 않습니다.");
+  assert.equal(store.acceptSummary(task, result), false);
+  assert.equal(store.items().length, 0);
+  assert.equal(store.work.processed_seq, 0);
+});
+test("append while summary running accepts snapshot and leaves later work", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const { task, result } = summary(store);
+  capture(store);
+  recognize(store, "담당자는 미정입니다.");
+  assert.equal(store.acceptSummary(task, result), true);
+  assert.ok(store.work.desired_seq > store.work.processed_seq);
+});
+test("retry with new pending changes uses one work row without unique collision", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const { task } = summary(store);
+  capture(store);
+  recognize(store, "일정을 다시 확인합니다.");
+  store.failSummary(task, "서버 연결 실패");
+  assert.equal(store.work.state, "idle");
+  assert.equal(store.work.attempts, 1);
+  assert.ok(store.work.desired_seq > task.through);
+});
+test("approval requires fresh final revision, old approved snapshot stays immutable", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const { task, result } = summary(store, true);
+  assert.equal(store.acceptSummary(task, result), true);
+  store.approve(store.meeting.summary_revision);
+  const approved = store.detail().snapshots[0];
+  assert.ok(approved.approved_at);
+  const segment = store.detail().segments[0];
+  store.editSegment(
+    segment.id,
+    segment.revision,
+    "기한을 다음 주로 변경합니다.",
+  );
+  assert.throws(() => store.approve(store.meeting.summary_revision));
+  assert.equal(
+    store.detail().snapshots.find((s) => s.id === approved.id)!.approved_at,
+    approved.approved_at,
+  );
+  assert.equal(store.meeting.minutes_state, "draft");
+});
+test("unrecognized audio prevents normal finalization, partial is explicit", () => {
+  const { store } = setup();
+  capture(store);
+  assert.throws(() => store.requestSummary(true, false));
+  store.requestSummary(true, true);
+  const task = store.prepareSummary()!;
+  store.acceptSummary(task, {
+    changes: [],
+    model_info: { engine: "none", model: "none", revision: "none" },
+  });
+  assert.throws(() => store.approve(store.meeting.summary_revision));
+  store.approve(store.meeting.summary_revision, true);
+  assert.match(store.markdown("minutes"), /누락/);
+});
+test("bad evidence rolls back entire result and cursor", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const { task, result } = summary(store);
+  result.changes[0].evidence[0].segment_id = "not-in-request";
+  assert.throws(() => store.acceptSummary(task, result));
+  assert.equal(store.items().length, 0);
+  assert.equal(store.work.processed_seq, 0);
+});
+test("archive remains after completion and bundle restore includes evidence", async () => {
+  const { root, store } = setup();
+  capture(store);
+  recognize(store);
+  const { task, result } = summary(store, true);
+  store.acceptSummary(task, result);
+  store.approve(store.meeting.summary_revision);
+  const destination = join(root, "archive.meetive");
+  await exportBundle(store, destination);
+  assert.ok(existsSync(destination));
+  const imported = await importBundle(
+    destination,
+    join(root, "imported"),
+    new Set(),
+  );
+  const restored = new MeetingStore(imported);
+  assert.equal(restored.meeting.minutes_state, "approved");
+  assert.equal(
+    restored.audioClip(restored.detail().segments[0].id).length,
+    64044,
+  );
+  assert.ok(readdirSync(join(store.directory, "audio")).length);
+  await assert.rejects(() =>
+    importBundle(
+      destination,
+      join(root, "duplicate"),
+      new Set([store.meeting.id]),
+    ),
+  );
+  restored.close();
+});
+
+test("manual refresh runs while automatic summaries are disabled and clears its request after completion", () => {
+  const { store } = setup();
+  store.setMeta("meeting", {
+    ...store.getMeta<any>("meeting"),
+    auto_summary: false,
+  });
+  capture(store);
+  recognize(store);
+  assert.equal(store.prepareSummary(), null);
+  const { task, result } = summary(store);
+  assert.equal(store.work.manual_requested, 1);
+  assert.equal(store.acceptSummary(task, result), true);
+  assert.equal(store.work.manual_requested, 0);
+  capture(store);
+  recognize(store, "다음 회의는 월요일입니다.");
+  assert.equal(store.prepareSummary(), null);
+});
+
+test("a new explicit summary request fences an earlier final response", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const { task, result } = summary(store, true);
+  store.requestSummary(false);
+  assert.equal(store.acceptSummary(task, result), false);
+  assert.equal(store.detail().snapshots.length, 0);
+  assert.ok(store.prepareSummary());
+});
+
+test("physical recording gaps require explicit finalization and approval acknowledgement", () => {
+  const { store } = setup();
+  const sid = store.start();
+  store.append(sid, Buffer.alloc(16000));
+  store.stop(sid, "마이크가 분리되었습니다.");
+  recognize(store);
+  assert.equal(store.meeting.pending_units, 0);
+  assert.throws(() => store.requestSummary(true), /누락/);
+  store.requestSummary(true, true);
+  const task = store.prepareSummary()!;
+  assert.ok(task);
+  store.acceptSummary(task, {
+    changes: [],
+    model_info: { engine: "test", model: "test", revision: "test" },
+  });
+  assert.equal(store.detail().snapshots[0].partial, true);
+  assert.throws(() => store.approve(store.meeting.summary_revision), /누락/);
+  store.approve(store.meeting.summary_revision, true);
+});
+
+test("resuming capture invalidates an in-flight finalization even before new STT exists", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const { task, result } = summary(store, true);
+  const sid = store.start();
+  assert.equal(store.acceptSummary(task, result), false);
+  assert.notEqual(store.meeting.minutes_state, "review_ready");
+  store.stop(sid);
+});
+
+test("forced units retain boundary review and cannot import context-owned samples", () => {
+  const { store } = setup();
+  capture(store, 21);
+  const task = store.claimUnit()!;
+  assert.ok(task);
+  const segments = [
+    {
+      start_sample: task.request.owned_start_sample,
+      end_sample: task.request.owned_end_sample,
+      text: "강제 분할된 문장",
+      timing_precision_ms: 10,
+    },
+  ];
+  const result: SttResult = {
+    type: "result",
+    job_id: task.request.job_id,
+    attempt_generation: task.request.attempt_generation,
+    segments,
+    model_info: { engine: "test", model: "test", revision: "test" },
+  };
+  assert.throws(
+    () =>
+      store.acceptStt(task.request, {
+        ...result,
+        segments: [
+          { ...segments[0], end_sample: task.request.owned_end_sample + 1 },
+        ],
+      }),
+    /시간 범위/,
+  );
+  assert.equal(store.acceptStt(task.request, result), true);
+  assert.equal(store.detail().segments[0].needs_review, true);
+});
+
+test("finalization visits canonical segments once even when an early segment has later edits", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store, "첫 번째 발언");
+  capture(store);
+  recognize(store, "두 번째 발언");
+  const original = store.detail().segments[0];
+  store.editSegment(original.id, 1, "첫 번째 발언 수정");
+  store.editSegment(original.id, 2, "첫 번째 발언 최종 수정");
+  store.db.prepare("UPDATE work SET batch_limit=1 WHERE id=1").run();
+  store.requestSummary(true);
+  const first = store.prepareSummary()!;
+  assert.equal(first.last, false);
+  assert.equal(first.through, 1);
+  store.acceptSummary(first, {
+    changes: [],
+    model_info: { engine: "test", model: "test", revision: "test" },
+  });
+  const second = store.prepareSummary()!;
+  assert.equal(second.last, true);
+  assert.equal(second.through, 2);
+  store.acceptSummary(second, {
+    changes: [],
+    model_info: { engine: "test", model: "test", revision: "test" },
+  });
+  assert.equal(store.work.processed_seq, store.work.desired_seq);
+  assert.equal(store.work.desired_seq, 4);
+  assert.equal(store.meeting.minutes_state, "review_ready");
+  assert.equal(store.prepareSummary(), null);
+});
+
+test("summary date is a Seoul calendar date rather than an ISO timestamp", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  store.setMeta("meeting", {
+    ...store.getMeta<any>("meeting"),
+    started_at: "2026-10-10T16:00:00Z",
+  });
+  const { task } = summary(store);
+  assert.equal(task.request.meeting_date, "2026-10-11");
+});
+
+test("long unrelated summary history is not copied into every new live request", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store, "이전 계획 검토");
+  const { task, result } = summary(store);
+  store.acceptSummary(task, result);
+  const first = store.detail().segments[0];
+  store.db
+    .prepare("UPDATE streams SET start_ms=0 WHERE id=?")
+    .run(first.stream_id);
+  capture(store);
+  recognize(store, "배포 장애를 조사합니다.");
+  const latest = store
+    .detail()
+    .segments.find((segment) => segment.id !== first.id)!;
+  store.db
+    .prepare("UPDATE streams SET start_ms=180000 WHERE id=?")
+    .run(latest.stream_id);
+  const next = store.prepareSummary()!;
+  assert.ok(next);
+  assert.equal(next.request.items.length, 0);
+  assert.equal(
+    next.request.segments.some((segment) => segment.id === first.id),
+    false,
+  );
+});
+
+test("corrected source sends historical item evidence separately and only commits current evidence", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store, "금요일까지 보고서를 작성합니다.");
+  const initial = summary(store);
+  store.acceptSummary(initial.task, initial.result);
+  const source = store.detail().segments[0];
+  store.editSegment(source.id, 1, "보고서 작성 기한은 정하지 않았습니다.");
+  const task = store.prepareSummary()!;
+  assert.ok(task);
+  assert.equal(
+    task.request.segments.find((segment) => segment.id === source.id)!.revision,
+    2,
+  );
+  assert.equal(
+    task.request.prior_segments?.find((segment) => segment.id === source.id)!
+      .revision,
+    1,
+  );
+  assert.equal(
+    task.request.prior_segments?.[0].text,
+    "금요일까지 보고서를 작성합니다.",
+  );
+  const change = {
+    ...initial.result.changes[0],
+    op: "update" as const,
+    item_id: store.items()[0].id,
+    due_text: null,
+    evidence: [{ segment_id: source.id, revision: 1 }],
+  };
+  assert.throws(
+    () => store.acceptSummary(task, { ...initial.result, changes: [change] }),
+    /근거/,
+  );
+  change.evidence[0].revision = 2;
+  assert.equal(
+    store.acceptSummary(task, { ...initial.result, changes: [change] }),
+    true,
+  );
+  assert.equal(store.items()[0].needs_review, false);
+  assert.equal(store.items()[0].evidence[0].revision, 2);
+});
+
+test("token overflow shrinks input to one unit without exhausting transient retry budget or advancing coverage", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  store.requestSummary(false);
+  for (const expected of [30, 15, 7, 3, 1]) {
+    const task = store.prepareSummary()!;
+    assert.ok(task);
+    store.failSummary(task, "INPUT_TOO_LARGE", true);
+    assert.equal(store.work.state, "idle");
+    assert.equal(store.work.batch_limit, expected);
+    assert.equal(store.work.attempts, 0);
+    assert.equal(store.work.processed_seq, 0);
+  }
+  const task = store.prepareSummary()!;
+  store.failSummary(task, "INPUT_TOO_LARGE", true);
+  assert.equal(store.work.state, "failed");
+  assert.equal(store.work.processed_seq, 0);
+});
+
+test("a crossing model utterance remains archived after ownership trimming and user edits", () => {
+  const { store } = setup();
+  capture(store, 22);
+  const task = store.claimUnit()!;
+  assert.equal(task.request.owned_end_sample, 320000);
+  const result = normalizeWhisperJson(
+    {
+      transcription: [
+        {
+          text: " 소유 문장 다음 문맥",
+          offsets: { from: 19000, to: 21000 },
+          tokens: [
+            { text: " 소유 문장", offsets: { from: 19000, to: 20000 } },
+            { text: " 다음 문맥", offsets: { from: 20000, to: 21000 } },
+          ],
+        },
+      ],
+    },
+    task.request,
+  );
+  assert.equal(store.acceptStt(task.request, result), true);
+  const segment = store.detail().segments[0];
+  assert.equal(segment.text, "소유 문장");
+  assert.equal(segment.needs_review, true);
+  store.editSegment(segment.id, segment.revision, "사용자가 수정한 문장");
+  const archived = JSON.parse(
+    (
+      store.db
+        .prepare("SELECT result_json FROM units WHERE id=?")
+        .get(task.request.job_id) as { result_json: string }
+    ).result_json,
+  ) as SttResult;
+  assert.equal(archived.raw_segments![0].text, " 소유 문장 다음 문맥");
+  assert.equal(archived.raw_segments![0].end_sample, 336000);
+  assert.equal(archived.segments[0].text, "소유 문장");
+  assert.deepEqual(archived.model_info, result.model_info);
+});
+
+test("legacy units migrate and preserve a silent result with model metadata across restart", () => {
+  const { root, store } = setup();
+  capture(store);
+  store.db.exec("ALTER TABLE units DROP COLUMN result_json");
+  store.close();
+  const reopened = new MeetingStore(join(root, "meeting"));
+  const task = reopened.claimUnit()!;
+  const result: SttResult = {
+    type: "result",
+    job_id: task.request.job_id,
+    attempt_generation: task.request.attempt_generation,
+    segments: [],
+    raw_segments: [],
+    model_info: {
+      engine: "silence-fixture",
+      model: "test",
+      revision: "pinned-revision",
+    },
+  };
+  assert.equal(reopened.acceptStt(task.request, result), true);
+  assert.equal(reopened.detail().segments.length, 0);
+  assert.equal(reopened.meeting.pending_units, 0);
+  reopened.close();
+  const restored = new MeetingStore(join(root, "meeting"));
+  try {
+    assert.deepEqual(
+      JSON.parse(
+        (
+          restored.db
+            .prepare("SELECT result_json FROM units WHERE id=?")
+            .get(task.request.job_id) as { result_json: string }
+        ).result_json,
+      ),
+      result,
+    );
+  } finally {
+    restored.close();
+  }
+});
+
+test("meeting detail bounds snapshot transfer while retaining older approvals in SQLite", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const initial = summary(store, true);
+  assert.equal(store.acceptSummary(initial.task, initial.result), true);
+  store.approve(store.meeting.summary_revision);
+  const approved = store.detail().snapshots[0];
+  for (let index = 0; index < 6; index++) {
+    const next = summary(store);
+    assert.equal(store.acceptSummary(next.task, next.result), true);
+  }
+  assert.equal(store.detail().snapshots.length, 5);
+  assert.equal(
+    store.detail().snapshots.some((snapshot) => snapshot.id === approved.id),
+    false,
+  );
+  assert.equal(
+    (
+      store.db
+        .prepare("SELECT approved_at FROM snapshots WHERE id=?")
+        .get(approved.id) as { approved_at: string }
+    ).approved_at,
+    approved.approved_at,
+  );
+  assert.equal(
+    (
+      store.db.prepare("SELECT count(*) count FROM snapshots").get() as {
+        count: number;
+      }
+    ).count,
+    7,
+  );
+});
+
+test.after(() => {
+  for (const { root, store } of fixtures) {
+    try {
+      store.close();
+    } catch {}
+    rmSync(root, { recursive: true, force: true });
+  }
+});

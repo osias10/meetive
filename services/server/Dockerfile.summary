@@ -1,0 +1,16 @@
+ARG VLLM_BASE_IMAGE=vllm/vllm-openai:v0.31.0
+FROM ${VLLM_BASE_IMAGE}
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
+    MEETIVE_HOST=0.0.0.0 MEETIVE_PORT=8000 VLLM_NO_USAGE_STATS=1 \
+    DO_NOT_TRACK=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    VLLM_ENABLE_RESPONSES_API_STORE=0 VLLM_DEBUG_LOG_API_SERVER_RESPONSE=false \
+    VLLM_CACHE_ROOT=/tmp/vllm TRITON_CACHE_DIR=/tmp/triton \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/torch HOME=/tmp/app
+WORKDIR /app
+COPY pyproject.toml /app/
+COPY meeting_server /app/meeting_server
+RUN python -m pip install --no-cache-dir . && useradd --uid 10001 --create-home app
+USER 10001:10001
+# This is intentionally the wrapper PID 1, not an independently restarted
+# vLLM daemon. A lost registry must terminate the old engine too.
+ENTRYPOINT ["python", "-m", "meeting_server.cli"]

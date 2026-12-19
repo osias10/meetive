@@ -1,0 +1,77 @@
+{
+  "name": "meetive",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first meeting recorder with selectable speech recognition",
+  "author": "Meetive",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "dev": "node tools/dev.mjs",
+    "build": "node tools/build.mjs",
+    "start": "electron .",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --test tests/*.test.ts src/audio/*.test.ts",
+    "dist": "npm run build && node tools/verify-native.mjs && electron-builder --win nsis --x64",
+    "pack": "npm run build && node tools/verify-native.mjs && electron-builder --dir --win --x64",
+    "test:e2e": "npm run build && node tools/e2e.mjs",
+    "format": "prettier --write src tests tools package.json tsconfig.json index.html"
+  },
+  "dependencies": {
+    "fflate": "0.8.3",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "ws": "8.22.0",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.2.3",
+    "@types/ws": "8.18.1",
+    "electron": "44.7.0",
+    "electron-builder": "26.15.3",
+    "esbuild": "0.28.2",
+    "playwright": "1.64.0",
+    "prettier": "3.9.10",
+    "typescript": "5.9.3",
+    "vite": "8.3.4"
+  },
+  "build": {
+    "appId": "kr.meetive.desktop",
+    "productName": "Meetive",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json",
+      "assets/meetive.png"
+    ],
+    "extraResources": [
+      {
+        "from": "native/resources",
+        "to": "native",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "assets/meetive.ico",
+      "signAndEditExecutable": true,
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false
+    },
+    "asar": true
+  }
+}
