@@ -108,7 +108,7 @@ const emptyState: AppState = {
   active_stream_id: null,
   active_meeting_id: null,
   importing_meeting_id: null,
-  version: "0.1.0",
+  version: "",
 };
 
 function errorText(error: unknown): string {
@@ -347,7 +347,7 @@ function NewMeetingDialog({
       description="대화에 집중할 준비를 해볼까요?"
       onClose={onClose}
     >
-      <form onSubmit={submit} className="modal-form">
+      <form onSubmit={submit} className="modal-form new-meeting-form">
         <label className="field-label">
           회의 이름
           <input
@@ -357,55 +357,6 @@ function NewMeetingDialog({
             placeholder="예: 서비스 기획 주간 회의"
             maxLength={150}
             required
-          />
-        </label>
-        <fieldset className="plain-fieldset">
-          <legend className="field-label">
-            음성 인식 위치{" "}
-            <span className="field-hint">
-              회의가 시작되면 변경할 수 없어요.
-            </span>
-          </legend>
-          <ModePicker value={mode} onChange={setMode} />
-        </fieldset>
-        {mode === "local" && !settings.model_status.ready && (
-          <div className="inline-note amber">
-            <Icon name="alert" />
-            <span>
-              녹음은 먼저 시작할 수 있습니다. 로컬 자막은 설정에서 음성 인식
-              모델을 준비한 뒤 생성됩니다.
-            </span>
-          </div>
-        )}
-        {mode === "openai" && !settings.whisper_url && (
-          <div className="inline-note amber">
-            <Icon name="alert" />
-            <span>
-              원격 Whisper 서버 주소가 없습니다. 녹음은 먼저 시작할 수 있으며,
-              설정에서 서버 주소를 저장한 뒤 자막이 생성됩니다.
-            </span>
-          </div>
-        )}
-        <label className="switch-row">
-          <span>
-            <strong>회의 내용을 자동으로 정리</strong>
-            <small>온라인일 때 요약·결정사항·할 일을 갱신해요.</small>
-          </span>
-          <input
-            type="checkbox"
-            checked={autoSummary}
-            onChange={(event) => setAutoSummary(event.target.checked)}
-            role="switch"
-          />
-          <span className="switch" aria-hidden="true" />
-        </label>
-        <label className="field-label">
-          회의 용어 <span className="optional">선택</span>
-          <textarea
-            rows={2}
-            value={glossary}
-            onChange={(event) => setGlossary(event.target.value)}
-            placeholder="제품명, 인명, 약어를 쉼표로 구분해 주세요."
           />
         </label>
         <div className="field-label">
@@ -461,6 +412,55 @@ function NewMeetingDialog({
             }}
           />
         </div>
+        <fieldset className="plain-fieldset">
+          <legend className="field-label">
+            음성 인식 위치{" "}
+            <span className="field-hint">
+              회의가 시작되면 변경할 수 없어요.
+            </span>
+          </legend>
+          <ModePicker value={mode} onChange={setMode} />
+        </fieldset>
+        {mode === "local" && !settings.model_status.ready && (
+          <div className="inline-note amber">
+            <Icon name="alert" />
+            <span>
+              녹음은 먼저 시작할 수 있습니다. 로컬 자막은 설정에서 음성 인식
+              모델을 준비한 뒤 생성됩니다.
+            </span>
+          </div>
+        )}
+        {mode === "openai" && !settings.whisper_url && (
+          <div className="inline-note amber">
+            <Icon name="alert" />
+            <span>
+              원격 Whisper 서버 주소가 없습니다. 녹음은 먼저 시작할 수 있으며,
+              설정에서 서버 주소를 저장한 뒤 자막이 생성됩니다.
+            </span>
+          </div>
+        )}
+        <label className="switch-row">
+          <span>
+            <strong>회의 내용을 자동으로 정리</strong>
+            <small>온라인일 때 요약·결정사항·할 일을 갱신해요.</small>
+          </span>
+          <input
+            type="checkbox"
+            checked={autoSummary}
+            onChange={(event) => setAutoSummary(event.target.checked)}
+            role="switch"
+          />
+          <span className="switch" aria-hidden="true" />
+        </label>
+        <label className="field-label">
+          회의 용어 <span className="optional">선택</span>
+          <textarea
+            rows={2}
+            value={glossary}
+            onChange={(event) => setGlossary(event.target.value)}
+            placeholder="제품명, 인명, 약어를 쉼표로 구분해 주세요."
+          />
+        </label>
         <div className="privacy-note">
           <Icon name="shield" size={17} />
           <p>
@@ -1147,7 +1147,7 @@ export default function App() {
           >
             <Icon name="settings" />
             <span>설정</span>
-            <small>v{app.version}</small>
+            {app.version && <small>v{app.version}</small>}
           </button>
           <div className="profile">
             <span className="avatar">

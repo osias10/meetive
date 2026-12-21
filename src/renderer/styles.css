@@ -1870,7 +1870,7 @@ button {
   font-weight: 550;
   line-height: 1.8;
 }
-.field-label input,
+.field-label input:not([hidden]),
 .field-label textarea {
   display: block;
   width: 100%;
@@ -2152,6 +2152,11 @@ button {
 }
 .modal-form > .field-label {
   margin-bottom: 21px;
+}
+.new-meeting-form .modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
 }
 .modal-file-row {
   display: flex;

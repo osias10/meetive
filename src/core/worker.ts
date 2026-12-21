@@ -50,6 +50,7 @@ import type {
 import { STT_MODES } from "../shared/contracts.ts";
 
 const config = workerData as {
+  appVersion?: string;
   dataDirectory: string;
   storageDirectory: string;
   storageRoots: string[];
@@ -208,7 +209,7 @@ const state = (): AppState => ({
   active_stream_id: active?.stream_id ?? null,
   active_meeting_id: active?.store.meeting.id ?? null,
   importing_meeting_id: importing?.store.meeting.id ?? null,
-  version: "0.1.0",
+  version: config.appVersion ?? "dev",
 });
 const readableError = (e: unknown) => {
   const code = e instanceof Error ? e.message : "알 수 없는 오류";

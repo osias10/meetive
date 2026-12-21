@@ -340,6 +340,7 @@ async function setup() {
   }
   worker = new Worker(join(__dirname, "worker.cjs"), {
     workerData: {
+      appVersion: app.getVersion(),
       dataDirectory,
       storageDirectory: prefs.storageDirectory,
       storageRoots: prefs.storageRoots,
