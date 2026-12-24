@@ -91,6 +91,7 @@ vLLM 설정 화면 시험은 빌드 후 `node tools/vllm-settings-e2e.mjs`로 �
 - [로컬 데이터와 복원](docs/local-data.md)
 - [검증 기록과 남은 인수 시험](docs/verification.md)
 - [로컬 엔진·모델 고정 정보](native/README.md)
+- [Meetive 서버를 통한 실시간 자막과 확정 녹취록](docs/stt-routing.md)
 - [서버 검증 기록](services/server/docs/verification.md)
 - [서버 배포: 로컬 GPU 또는 외부 Whisper·LLM 연결](deploy/README.md)
 

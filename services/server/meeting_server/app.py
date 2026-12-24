@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 from contextlib import asynccontextmanager
+from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -19,6 +20,7 @@ from .engines import FasterWhisperStt, MockStt, MockSummary, TranscriptionOutput
 from .errors import ServiceError, invalid
 from .settings import Settings
 from .whisper_remote import RemoteWhisperStt
+from .realtime import RealtimeStt
 
 
 def authorized(header: str | None, settings: Settings) -> bool:
@@ -84,13 +86,18 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
     settings = settings or Settings.from_env()
     stt = stt_engine
     summary = summary_engine
+    realtime = None
     if settings.role in {"all", "stt"} and stt is None:
+        if not settings.mock and settings.realtime_model:
+            realtime = RealtimeStt(settings)
         stt = (MockStt() if settings.mock else
-               RemoteWhisperStt(settings) if settings.whisper_url else FasterWhisperStt(settings))
+               RemoteWhisperStt(settings) if settings.whisper_url else realtime or FasterWhisperStt(settings))
     if settings.role in {"all", "summary"} and summary is None:
         summary = (MockSummary() if settings.mock else
                    VllmSummary(settings, VllmOwner(settings) if settings.own_vllm else None))
     stt_gate, summary_gate = Inflight(2), Inflight(1)
+    # Live sessions relay to an external Realtime API and never hold a final-job slot.
+    live_gate = Inflight(settings.realtime_max_sessions)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -107,7 +114,10 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
             # Tasks retain their slot after a disconnected client, and finish
             # within bounded input/output limits. Process termination destroys
             # model memory when a container cannot complete its graceful stop.
-            tasks = stt_gate.tasks | summary_gate.tasks
+            # A live caption has no value without its client; stop it immediately.
+            for task in live_gate.tasks:
+                task.cancel()
+            tasks = stt_gate.tasks | summary_gate.tasks | live_gate.tasks
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             await app.state.http.aclose()
@@ -120,6 +130,7 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.state.stt_gate = stt_gate
     app.state.summary_gate = summary_gate
+    app.state.live_gate = live_gate
     app.state.settings = settings
     app.state.stt_engine = stt
     app.state.summary_engine = summary
@@ -179,6 +190,8 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
                 backend_capabilities(settings.stt_url), backend_capabilities(settings.summary_url))
             return {
                 **limits, "stt_ready": bool(stt_caps.get("stt_ready", False)),
+                "stt_realtime": stt_caps.get("stt_realtime") is True,
+                "stt_audio": stt_caps.get("stt_audio") is True,
                 "summary_ready": bool(llm_caps.get("summary_ready", False)),
                 "stt_model": stt_caps.get("stt_model", settings.stt_model_name),
                 "summary_model": llm_caps.get("summary_model", settings.summary_model),
@@ -190,6 +203,7 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
             summary_ready = False
         return {
             **limits, "stt_ready": bool(stt and stt.ready), "summary_ready": summary_ready,
+            "stt_realtime": realtime is not None, "stt_audio": isinstance(stt, RemoteWhisperStt),
             "stt_model": stt.info.model if stt else settings.stt_model_name,
             "summary_model": summary.info.model if summary else settings.summary_model,
             "stt_model_revision": stt.info.revision if stt else settings.stt_revision or None,
@@ -247,10 +261,13 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
         except (WebSocketDisconnect, RuntimeError):
             pass
 
-    async def proxy_stt(ws: WebSocket):
-        url = settings.stt_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/v1/stt"
+    async def proxy_stt(ws: WebSocket, path="/v1/stt"):
+        url = settings.stt_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + path
+        headers = {"Authorization": "Bearer " + settings.internal_key}
+        if ws.headers.get(FEATURES_HEADER) == "realtime-backup":
+            headers[FEATURES_HEADER] = "realtime-backup"
         try:
-            async with connect(url, additional_headers={"Authorization": "Bearer " + settings.internal_key},
+            async with connect(url, additional_headers=headers,
                                max_size=1_048_576, max_queue=2, open_timeout=5, close_timeout=5) as upstream:
                 async def send():
                     while True:
@@ -276,6 +293,96 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
                     await asyncio.gather(*tasks, return_exceptions=True)
         except Exception:
             await websocket_error(ws, ServiceError("STT_UNAVAILABLE", "음성 인식 서버에 연결하지 못했습니다.", 503, True))
+
+    @app.websocket("/v1/stt/live")
+    async def live_transcription(ws: WebSocket):
+        await ws.accept()
+        if not authorized(ws.headers.get("authorization"), settings):
+            await websocket_error(ws, ServiceError("UNAUTHORIZED", "서버 인증이 필요합니다.", 401))
+            return
+        if settings.role == "gateway":
+            await proxy_stt(ws, "/v1/stt/live")
+            return
+        if realtime is None:
+            await websocket_error(ws, ServiceError("STT_UNAVAILABLE", "실시간 인식 설정이 없습니다.", 503))
+            return
+
+        uploaded = asyncio.Event()
+
+        async def frames():
+            deadline = asyncio.get_running_loop().time() + settings.websocket_timeout
+            total = 0
+            while True:
+                async with asyncio.timeout_at(deadline):
+                    message = await ws.receive()
+                if message["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect()
+                data = message.get("bytes")
+                if data is None:
+                    end = message.get("text", "")
+                    if not total or len(end) > 64:
+                        raise invalid()
+                    if json.loads(end) != {"type": "end"}:
+                        raise invalid()
+                    uploaded.set()
+                    return
+                total += len(data)
+                if not data or len(data) % 2 or len(data) > 16000 or total > MAX_SAMPLES * 2:
+                    raise invalid()
+                yield data
+
+        async def partial(text):
+            await ws.send_json({"type": "partial", "text": text})
+
+        async def run():
+            # Validate the first frame before starting a billable upstream session.
+            source = frames()
+            first = await anext(source)
+
+            async def audio():
+                yield first
+                async for part in source:
+                    yield part
+
+            try:
+                return await realtime.stream(audio(), partial)
+            finally:
+                await source.aclose()
+
+        async def client_gone():
+            # Only read after the upload finished; frames() owns receive() until then.
+            await uploaded.wait()
+            while (await ws.receive())["type"] != "websocket.disconnect":
+                pass
+
+        watcher = None
+        try:
+            key = "live/" + uuid4().hex
+            live_gate.acquire(key)
+            task = live_gate.execute(key, run)
+            watcher = asyncio.create_task(client_gone())
+            await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                # The desktop gave up on this turn. Free the slot and the upstream session.
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                return
+            text, samples = task.result()
+            await ws.send_json({"type": "done", "text": text, "sample_count": samples,
+                                "model_info": realtime.info.model_dump()})
+            await ws.close()
+        except ServiceError as error:
+            await websocket_error(ws, error)
+        except WebSocketDisconnect:
+            return
+        except (ValueError, StopAsyncIteration):
+            await websocket_error(ws, invalid())
+        except Exception:
+            await websocket_error(ws, ServiceError("STT_UNAVAILABLE", "실시간 인식에 실패했습니다.", 503, True))
+        finally:
+            if watcher and not watcher.done():
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
 
     @app.websocket("/v1/stt")
     async def transcribe(ws: WebSocket):
@@ -307,6 +414,10 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
                 payload = SttStart.model_validate_json(text)
             except ValidationError:
                 raise invalid() from None
+            if payload.purpose == "preview" and stt is realtime:
+                # Each preview would open a new billable Realtime session for the
+                # whole open tail. Live captions already cover this configuration.
+                raise ServiceError("PREVIEW_UNAVAILABLE", "실시간 인식 서버는 미리보기 요청을 받지 않습니다.", 409)
             # The PC increments attempt_generation after losing a connection.
             # The original job still owns this ID until GPU execution finishes.
             key = payload.job_id
@@ -339,11 +450,28 @@ def create_app(settings: Settings | None = None, *, stt_engine=None, summary_eng
             pcm.clear()
 
             async def recognize():
-                output = await stt.transcribe(audio, payload)
+                engine = stt
+                try:
+                    if realtime is not None and engine is not realtime and payload.purpose == "final":
+                        # Bound the Audio wait so a hung endpoint cannot consume the whole job.
+                        async with asyncio.timeout(min(settings.whisper_fallback_timeout,
+                                                       settings.request_timeout)):
+                            output = await engine.transcribe(audio, payload)
+                    else:
+                        output = await engine.transcribe(audio, payload)
+                except (ServiceError, TimeoutError) as error:
+                    # A desktop with a matching completed live result already has its backup.
+                    if (not realtime or engine is realtime or payload.purpose != "final"
+                            or ws.headers.get(FEATURES_HEADER) == "realtime-backup"):
+                        if isinstance(error, TimeoutError):
+                            raise ServiceError("STT_UNAVAILABLE", "음성 인식 응답이 지연되었습니다.", 503, True) from None
+                        raise
+                    engine = realtime
+                    output = await engine.transcribe(audio, payload)
                 result = SttResult(job_id=payload.job_id, attempt_generation=payload.attempt_generation,
                     segments=output.segments if isinstance(output, TranscriptionOutput) else output,
                     raw_segments=output.raw_segments if isinstance(output, TranscriptionOutput) else None,
-                    model_info=stt.info)
+                    model_info=engine.info)
                 if any(s.start_sample < payload.owned_start_sample or s.end_sample > payload.owned_end_sample for s in result.segments):
                     raise ServiceError("INVALID_MODEL_OUTPUT", "인식 결과의 음원 범위가 올바르지 않습니다.", 502, True)
                 if any(s.start_sample < payload.input_start_sample or s.end_sample > payload.input_start_sample + payload.sample_count for s in result.raw_segments or []):

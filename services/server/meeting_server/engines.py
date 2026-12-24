@@ -381,7 +381,8 @@ class VllmSummary:
                 if type(count) is not int or count < 0:
                     raise ValueError("Tokenizer contract mismatch")
                 if count > self.settings.input_max_tokens:
-                    raise ServiceError("INPUT_TOO_LARGE", "요약 입력을 6,000 tokens 이하로 나누세요.", 413)
+                    raise ServiceError("INPUT_TOO_LARGE",
+                                       f"요약 입력을 {self.settings.input_max_tokens:,}토큰 이하로 나누세요.", 413)
             response = await self._post("/v1/chat/completions", {
                 "model": self.settings.summary_model, "messages": messages,
                 "temperature": 0, "max_tokens": self.settings.summary_max_tokens,

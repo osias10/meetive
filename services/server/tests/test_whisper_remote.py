@@ -118,3 +118,172 @@ def test_websocket_stt_uses_configured_whisper(settings, stt_start, headers):
 def test_invalid_remote_url_rejected(settings, url):
     with pytest.raises(ValueError):
         replace(settings, whisper_url=url)
+
+
+async def test_rejected_temperature_retries_minimal_json_and_remembers(settings, stt_start):
+    requests = []
+
+    def handler(req):
+        requests.append(req)
+        if len(requests) == 1:
+            return httpx.Response(400, json={"error": {"param": "temperature"}})
+        return httpx.Response(200, json={"text": "발언"})
+
+    engine = RemoteWhisperStt(remote_settings(settings))
+    await engine.client.aclose()
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    request = SttStart.model_validate({**stt_start, "owned_start_sample": 8000, "glossary": ["Meetive"]})
+    try:
+        for _ in range(2):
+            result = await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, request)
+            assert result.segments[0].start_sample == 8000
+            assert result.segments[0].needs_review
+    finally:
+        await engine.close()
+    assert len(requests) == 3
+    for req in requests[1:]:
+        assert b"temperature" not in req.content and b"timestamp_granularities" not in req.content
+        assert b"prompt" not in req.content and b"verbose_json" not in req.content
+        assert b"\x00" * 16000 not in req.content
+
+
+def form(req) -> bytes:
+    return req.content.split(b'name="file"')[0]
+
+
+async def engine_with(settings, handler):
+    engine = RemoteWhisperStt(remote_settings(settings))
+    await engine.client.aclose()
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return engine
+
+
+def context_request(stt_start):
+    # 0.5 s of neighbouring audio before the owned range.
+    return SttStart.model_validate({**stt_start, "owned_start_sample": 8000, "glossary": ["Meetive"]})
+
+
+async def test_format_rejection_keeps_glossary_and_trims(settings, stt_start):
+    requests = []
+
+    def handler(req):
+        requests.append(req)
+        if b"verbose_json" in req.content:
+            return httpx.Response(400, json={"error": {"message": "response_format 'verbose_json' is not compatible"}})
+        return httpx.Response(200, json={"text": "발언"})
+
+    engine = await engine_with(settings, handler)
+    try:
+        for _ in range(2):
+            result = await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, context_request(stt_start))
+            assert result.segments[0].start_sample == 8000
+    finally:
+        await engine.close()
+    assert len(requests) == 3
+    for req in requests[1:]:
+        assert b"Meetive" in form(req) and b'name="temperature"' in form(req)
+        assert b"verbose_json" not in req.content and b"\x00" * 16000 not in req.content
+
+
+async def test_long_glossary_is_dropped_only_for_that_request(settings, stt_start):
+    requests = []
+
+    def handler(req):
+        requests.append(req)
+        if len(requests) == 1:
+            return httpx.Response(400, json={"error": {
+                "message": "The decoder prompt (length 470) is longer than the maximum model length of 448"}})
+        return httpx.Response(200, json={"text": "발언", "segments": [{"start": 0.5, "end": 1.0, "text": "발언"}]})
+
+    engine = await engine_with(settings, handler)
+    try:
+        for _ in range(2):
+            result = await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, context_request(stt_start))
+            assert not result.segments[0].needs_review
+    finally:
+        await engine.close()
+    assert [b"Meetive" in form(req) for req in requests] == [True, False, True]
+    assert all(b"verbose_json" in req.content for req in requests)
+
+
+async def test_unsupported_prompt_stays_off(settings, stt_start):
+    requests = []
+
+    def handler(req):
+        requests.append(req)
+        if b"Meetive" in form(req):
+            return httpx.Response(422, json={"detail": [{"loc": ["body", "prompt"], "msg": "extra fields not permitted"}]})
+        return httpx.Response(200, json={"text": "발언", "segments": [{"start": 0.5, "end": 1.0, "text": "발언"}]})
+
+    engine = await engine_with(settings, handler)
+    try:
+        for _ in range(2):
+            await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, context_request(stt_start))
+    finally:
+        await engine.close()
+    assert len(requests) == 3 and b"verbose_json" in requests[2].content
+
+
+async def test_ignored_verbose_json_never_keeps_neighbouring_audio(settings, stt_start):
+    requests = []
+
+    def handler(req):
+        requests.append(req)
+        return httpx.Response(200, json={"text": "이전 발언 포함" if len(requests) == 1 else "발언"})
+
+    engine = await engine_with(settings, handler)
+    try:
+        for _ in range(2):
+            result = await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, context_request(stt_start))
+            assert [s.text for s in result.segments] == ["발언"]
+            assert result.segments[0].start_sample == 8000 and result.segments[0].needs_review
+    finally:
+        await engine.close()
+    assert len(requests) == 3
+    assert b"\x00" * 16000 in requests[0].content
+    for req in requests[1:]:
+        assert b"verbose_json" not in req.content and b"\x00" * 16000 not in req.content
+
+
+async def test_explicit_json_format_sends_minimal_fields(settings, stt_start):
+    requests = []
+
+    def handler(req):
+        requests.append(req)
+        return httpx.Response(200, json={"text": "발언"})
+
+    engine = RemoteWhisperStt(replace(remote_settings(settings), whisper_format="json"))
+    await engine.client.aclose()
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, context_request(stt_start))
+    finally:
+        await engine.close()
+    fields = form(requests[0])
+    assert len(requests) == 1 and b"verbose_json" not in fields
+    assert b"temperature" not in fields and b"prompt" not in fields
+
+
+async def test_short_tail_is_padded_with_silence_not_neighbouring_audio(settings, stt_start):
+    sizes = []
+
+    def handler(req):
+        wav = req.content.split(b"RIFF", 1)[1]
+        samples = int.from_bytes(wav[36:40], "little") // 2
+        sizes.append(samples)
+        if samples < 1600:
+            return httpx.Response(400, json={"error": {"code": "audio_too_short"}})
+        return httpx.Response(200, json={"text": "네"})
+
+    engine = RemoteWhisperStt(replace(remote_settings(settings), whisper_format="json"))
+    await engine.client.aclose()
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    # A 640-sample tail after a stop, with 1 s of preceding context.
+    request = SttStart.model_validate({**stt_start, "owned_start_sample": 16000, "owned_end_sample": 16640,
+                                       "sample_count": 16640})
+    try:
+        result = await engine.transcribe(b"\x07\x00" * 16000 + b"\x01\x00" * 640, request)
+    finally:
+        await engine.close()
+    assert sizes == [8000]
+    assert (result.segments[0].start_sample, result.segments[0].end_sample) == (16000, 16640)
