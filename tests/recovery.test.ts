@@ -139,10 +139,12 @@ async function killedRecording(t: TestContext, fault: Fault) {
   });
   const signal = await new Promise<ChildSignal>((resolveSignal, reject) => {
     let stdout = "";
+    // Every frame is fsynced, so a busy disk can push the rotation case past 20 seconds.
+    // A writer that dies is reported at once by "close"; this only bounds a hang.
     const deadline = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error(`Writer did not reach ${fault}: ${stderr}`));
-    }, 20_000);
+    }, 120_000);
     child.once("error", (error) => {
       clearTimeout(deadline);
       reject(error);
