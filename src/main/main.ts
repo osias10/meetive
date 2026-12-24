@@ -698,11 +698,13 @@ async function setup() {
         if (!response.ok)
           return { ok: false, message: `서버 응답: ${response.status}` };
         const body = (await response.json()) as any;
+        const stt = [body.stt_audio && "Audio", body.stt_realtime && "Realtime"]
+          .filter(Boolean).join(" + ");
         return {
           ok: body.protocol_version === 1,
           message:
             body.protocol_version === 1
-              ? `연결됨 · 음성 인식 ${body.stt_ready ? "준비" : "대기"} · 요약 ${body.summary_ready ? "준비" : "대기"}`
+              ? `연결됨 · 음성 인식 ${body.stt_ready ? "준비" : "대기"}${stt ? ` (${stt})` : ""} · 요약 ${body.summary_ready ? "준비" : "대기"}`
               : "지원하지 않는 서버 버전입니다.",
         };
       } catch {

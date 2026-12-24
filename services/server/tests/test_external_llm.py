@@ -164,3 +164,102 @@ def test_cpu_stack_routes_both_services_without_starting_models(settings, header
 def test_invalid_or_conflicting_remote_configuration(settings, updates):
     with pytest.raises(ValueError):
         remote(settings, **updates)
+
+
+def test_token_defaults_when_env_is_missing_or_blank(monkeypatch):
+    monkeypatch.setenv("MEETIVE_MOCK", "1")
+    monkeypatch.setenv("MEETIVE_API_KEYS", "test-key-not-for-production")
+    monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
+    monkeypatch.setenv("LLM_MAX_INPUT_TOKENS", "")
+    monkeypatch.setenv("LLM_CONTEXT_TOKENS", " ")
+    config = Settings.from_env()
+    assert (config.input_max_tokens, config.summary_max_tokens, config.summary_context_tokens) == (6000, 1024, 8192)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("LLM_MAX_TOKENS", "0"),
+    ("LLM_MAX_TOKENS", "1.5"),
+    ("LLM_MAX_INPUT_TOKENS", "-1"),
+    ("LLM_CONTEXT_TOKENS", "many"),
+    ("LLM_MAX_TOKENS", "4096"),
+])
+def test_invalid_token_budget_rejected_at_startup(monkeypatch, name, value):
+    monkeypatch.setenv("MEETIVE_MOCK", "1")
+    monkeypatch.setenv("MEETIVE_API_KEYS", "test-key-not-for-production")
+    for key in ("LLM_MAX_TOKENS", "LLM_MAX_INPUT_TOKENS", "LLM_CONTEXT_TOKENS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env()
+
+
+async def test_token_budget_applies_to_capabilities_tokenizer_and_generation(monkeypatch, headers, summary_request):
+    for name, value in {
+        "MEETIVE_ROLE": "summary", "MEETIVE_API_KEYS": "test-key-not-for-production",
+        "LLM_BASE_URL": "https://llm.test", "LLM_TOKENIZE": "1", "LLM_MAX_TOKENS": "4096",
+        "LLM_MAX_INPUT_TOKENS": "12288", "LLM_CONTEXT_TOKENS": "16384",
+    }.items():
+        monkeypatch.setenv(name, value)
+    settings = Settings.from_env()
+    count = 12288
+    sent = []
+
+    def handler(request):
+        if request.url.path == "/tokenize":
+            return httpx.Response(200, json={"count": count})
+        sent.append(json.loads(request.content)["max_tokens"])
+        return httpx.Response(200, json=completion())
+
+    engine = await engine_with_transport(settings, handler)
+    app = create_app(settings, summary_engine=engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                     headers=headers) as client:
+            caps = (await client.get("/v1/capabilities")).json()
+            assert caps["input_max_tokens"] == 12288
+            assert caps["summary_output_max_tokens"] == 4096
+            assert caps["summary_context_max_tokens"] == 16384
+            assert (await client.post("/v1/summary", json=summary_request)).status_code == 200
+            count += 1
+            response = await client.post("/v1/summary", json=summary_request)
+            assert response.status_code == 413 and "12,288" in response.json()["error"]["message"]
+            assert sent == [4096]
+    finally:
+        await engine.close()
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("REALTIME_MAX_SESSIONS", "0"), ("REALTIME_MAX_SESSIONS", "65"),
+    ("WHISPER_FALLBACK_TIMEOUT", "4"), ("WHISPER_FALLBACK_TIMEOUT", "86"),
+    ("WHISPER_FALLBACK_TIMEOUT", "1.5"),
+])
+def test_invalid_stt_limits_rejected_at_startup(monkeypatch, name, value):
+    monkeypatch.setenv("MEETIVE_MOCK", "1")
+    monkeypatch.setenv("MEETIVE_API_KEYS", "test-key-not-for-production")
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env()
+
+
+def test_stt_limits_from_env(monkeypatch):
+    monkeypatch.setenv("MEETIVE_MOCK", "1")
+    monkeypatch.setenv("MEETIVE_API_KEYS", "test-key-not-for-production")
+    monkeypatch.delenv("REALTIME_MAX_SESSIONS", raising=False)
+    monkeypatch.setenv("WHISPER_FALLBACK_TIMEOUT", "")
+    config = Settings.from_env()
+    assert (config.realtime_max_sessions, config.whisper_fallback_timeout) == (2, 30)
+    monkeypatch.setenv("REALTIME_MAX_SESSIONS", "8")
+    monkeypatch.setenv("WHISPER_FALLBACK_TIMEOUT", "60")
+    config = Settings.from_env()
+    assert (config.realtime_max_sessions, config.whisper_fallback_timeout) == (8, 60)
+
+
+def test_stt_endpoint_required_without_local_model(monkeypatch):
+    monkeypatch.setenv("MEETIVE_API_KEYS", "test-key-not-for-production")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.test")
+    for name in ("WHISPER_BASE_URL", "REALTIME_MODEL", "STT_MODEL_PATH", "MEETIVE_MOCK"):
+        monkeypatch.delenv(name, raising=False)
+    # A revision alone used to pass validation and then exit silently at model load.
+    monkeypatch.setenv("STT_MODEL_REVISION", "abc123")
+    with pytest.raises(ValueError, match="WHISPER_BASE_URL or REALTIME_MODEL"):
+        Settings.from_env()

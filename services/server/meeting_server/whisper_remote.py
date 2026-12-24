@@ -41,6 +41,12 @@ def invalid_output() -> ServiceError:
     return ServiceError("INVALID_MODEL_OUTPUT", "Whisper 응답 형식이 올바르지 않습니다.", 502, True)
 
 
+def owned_pcm(pcm: bytes, request: SttStart) -> bytes:
+    start = request.owned_start_sample - request.input_start_sample
+    end = request.owned_end_sample - request.input_start_sample
+    return pcm[start * 2:end * 2]
+
+
 def mapped_output(value: object, request: SttStart) -> TranscriptionOutput:
     if not isinstance(value, dict):
         raise invalid_output()
@@ -93,6 +99,31 @@ def mapped_output(value: object, request: SttStart) -> TranscriptionOutput:
     return TranscriptionOutput(owned, raw)
 
 
+# Upstream 400/422 bodies are matched only against these fixed words; their text
+# is never forwarded to the desktop client or logs.
+FORMAT_WORDS = ("response_format", "verbose_json", "timestamp_granularit")
+LENGTH_WORDS = ("long", "length", "exceed", "maximum", "too many", "token")
+
+
+class _Rejected(Exception):
+    def __init__(self, reason: str):
+        super().__init__()
+        self.reason = reason
+
+
+# APIs reject very short clips (OpenAI: under 0.1 s). A tail unit after a stop can
+# be a few milliseconds long, so pad with silence rather than neighbouring speech.
+MIN_UPLOAD_SAMPLES = 8000
+
+
+def trimmed(pcm: bytes, request: SttStart) -> tuple[bytes, SttStart]:
+    # Text-only results cannot be trimmed by timestamp; send the owned range only.
+    audio = owned_pcm(pcm, request)
+    target = request.model_copy(update={"input_start_sample": request.owned_start_sample,
+                                        "sample_count": len(audio) // 2})
+    return audio + bytes(max(0, MIN_UPLOAD_SAMPLES * 2 - len(audio))), target
+
+
 class RemoteWhisperStt:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -101,20 +132,27 @@ class RemoteWhisperStt:
         self.info = ModelInfo(engine="openai-compatible/audio-transcriptions",
                               model=settings.stt_model_name, revision=settings.stt_revision or "unknown")
         self.ready = True  # Configured endpoint; request failures are reported per job.
+        # Options the server accepted so far. WHISPER_FORMAT=json starts with the
+        # minimal Wyoming-compatible request: file, model, language, response_format=json.
+        auto = settings.whisper_format != "json"
+        self.timestamps = self.temperature = self.prompt = auto
         self.client = httpx.AsyncClient(timeout=settings.request_timeout,
                                         follow_redirects=False, trust_env=False)
 
     async def close(self):
         await self.client.aclose()
 
-    async def _post(self, wav: bytes, request: SttStart, format: str) -> object:
+    async def _post(self, wav: bytes, request: SttStart, *, timestamps: bool,
+                    temperature: bool, prompt: bool) -> dict:
         data = {"model": self.settings.stt_model_name, "language": request.language,
-                "response_format": format, "temperature": "0"}
-        if format == "verbose_json":
+                "response_format": "verbose_json" if timestamps else "json"}
+        if timestamps:
             data["timestamp_granularities[]"] = "segment"
-        prompt = glossary_prompt(request.glossary)
-        if prompt:
-            data["prompt"] = prompt
+        if temperature:
+            data["temperature"] = "0"
+        if prompt and (text := glossary_prompt(request.glossary)):
+            data["prompt"] = text
+        optional = timestamps or temperature or "prompt" in data
         headers = {"Accept": "application/json"}
         if self.settings.whisper_key:
             headers["Authorization"] = "Bearer " + self.settings.whisper_key
@@ -133,19 +171,45 @@ class RemoteWhisperStt:
                 except (ValueError, UnicodeError):
                     raise invalid_output() from None
                 if response.status_code != 200:
-                    # Never pass upstream text to the desktop client or logs.
-                    if (format == "verbose_json" and response.status_code in {400, 422} and
-                            any(name in str(result).lower() for name in
-                                ("response_format", "verbose_json", "timestamp_granularit"))):
-                        return None
+                    if optional and response.status_code in {400, 422}:
+                        raise _Rejected(str(result).lower())
                     raise ServiceError("STT_UNAVAILABLE", "Whisper 서버 요청에 실패했습니다.", 503, True)
+                if not isinstance(result, dict):
+                    raise invalid_output()
                 return result
         except httpx.HTTPError:
             raise ServiceError("STT_UNAVAILABLE", "Whisper 서버에 연결하지 못했습니다.", 503, True) from None
 
     async def transcribe(self, pcm: bytes, request: SttStart) -> TranscriptionOutput:
-        wav = wav_bytes(pcm)
-        result = await self._post(wav, request, "verbose_json")
-        if result is None:
-            result = await self._post(wav, request, "json")
-        return mapped_output(result, request)
+        prompt = self.prompt
+        for _ in range(4):
+            timestamps, temperature = self.timestamps, self.temperature
+            audio, target = (pcm, request) if timestamps else trimmed(pcm, request)
+            try:
+                result = await self._post(wav_bytes(audio), target, timestamps=timestamps,
+                                          temperature=temperature, prompt=prompt)
+            except _Rejected as rejected:
+                reason = rejected.reason
+                if temperature and "temperature" in reason:
+                    # Wyoming-style bridge. Use the minimal request until restart.
+                    self.timestamps = self.temperature = self.prompt = prompt = False
+                elif timestamps and any(word in reason for word in FORMAT_WORDS):
+                    # e.g. gpt-4o-transcribe: plain JSON, but keep the glossary.
+                    self.timestamps = False
+                elif prompt and "prompt" in reason:
+                    # A long glossary affects only this meeting. Unsupported prompts stay off.
+                    prompt = False
+                    if not any(word in reason for word in LENGTH_WORDS):
+                        self.prompt = False
+                else:
+                    raise ServiceError("STT_UNAVAILABLE", "Whisper 서버 요청에 실패했습니다.", 503, True) from None
+                continue
+            text = result.get("text")
+            if timestamps and not result.get("segments") and isinstance(text, str) and text.strip():
+                # The server ignored verbose_json. Never store neighbouring seconds as owned text.
+                self.timestamps = False
+                if target.input_start_sample != target.owned_start_sample or \
+                        target.input_start_sample + target.sample_count != target.owned_end_sample:
+                    continue
+            return mapped_output(result, target)
+        raise ServiceError("STT_UNAVAILABLE", "Whisper 서버 요청에 실패했습니다.", 503, True)

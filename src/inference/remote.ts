@@ -56,6 +56,7 @@ export class RemoteTranscriber {
     request: SttRequest,
     pcm: Uint8Array,
     signal?: AbortSignal,
+    hasRealtimeBackup = false,
   ): Promise<SttResult> {
     validateSttRequest(request, pcm);
     signal?.throwIfAborted();
@@ -63,7 +64,10 @@ export class RemoteTranscriber {
     if (!this.options.apiKey) throw new Error("SERVER_API_KEY_REQUIRED");
     return await new Promise<SttResult>((resolve, reject) => {
       const socket = new WebSocket(url, {
-        headers: { Authorization: `Bearer ${this.options.apiKey}` },
+        headers: {
+          Authorization: `Bearer ${this.options.apiKey}`,
+          ...(hasRealtimeBackup ? { "X-Meetive-Features": "realtime-backup" } : {}),
+        },
         maxPayload: 2 * 1024 * 1024,
         handshakeTimeout: 15000,
         perMessageDeflate: false,

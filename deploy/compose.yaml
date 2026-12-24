@@ -49,6 +49,9 @@ services:
         PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.12.12-slim-bookworm}
     environment:
       MEETIVE_ROLE: gateway
+      LLM_MAX_TOKENS: "${LLM_MAX_TOKENS:-1024}"
+      LLM_MAX_INPUT_TOKENS: "${LLM_MAX_INPUT_TOKENS:-6000}"
+      LLM_CONTEXT_TOKENS: "${LLM_CONTEXT_TOKENS:-8192}"
       MEETIVE_API_KEYS_FILE: /run/secrets/client_keys
       MEETIVE_INTERNAL_KEY_FILE: /run/secrets/internal_key
       MEETIVE_DASHBOARD_USER: ${MEETIVE_DASHBOARD_USER:?Set the dashboard username}
@@ -72,11 +75,18 @@ services:
     environment:
       MEETIVE_ROLE: stt
       MEETIVE_API_KEYS_FILE: /run/secrets/internal_key
-      WHISPER_BASE_URL: ${WHISPER_BASE_URL:?Set the external Whisper API base URL}
+      WHISPER_BASE_URL: ${WHISPER_BASE_URL:-}
+      WHISPER_FORMAT: ${WHISPER_FORMAT:-auto}
+      REALTIME_MODEL: ${REALTIME_MODEL:-}
+      REALTIME_BASE_URL: ${REALTIME_BASE_URL:-}
+      REALTIME_PROTOCOL: ${REALTIME_PROTOCOL:-vllm}
+      REALTIME_MAX_SESSIONS: "${REALTIME_MAX_SESSIONS:-2}"
+      WHISPER_FALLBACK_TIMEOUT: "${WHISPER_FALLBACK_TIMEOUT:-30}"
+      REALTIME_API_KEY_FILE: ${REALTIME_KEY_FILE:+/run/secrets/realtime_key}
       WHISPER_API_KEY_FILE: /run/secrets/whisper_key
       STT_MODEL_NAME: ${WHISPER_MODEL:-whisper-1}
       STT_MODEL_REVISION: ${STT_MODEL_REVISION:-}
-    secrets: [internal_key, whisper_key]
+    secrets: [internal_key, whisper_key, realtime_key]
     networks: [backend, inference-egress]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
@@ -94,6 +104,9 @@ services:
         VLLM_BASE_IMAGE: ${VLLM_BASE_IMAGE:-vllm/vllm-openai:v0.31.0}
     environment:
       MEETIVE_ROLE: summary
+      LLM_MAX_TOKENS: "${LLM_MAX_TOKENS:-1024}"
+      LLM_MAX_INPUT_TOKENS: "${LLM_MAX_INPUT_TOKENS:-6000}"
+      LLM_CONTEXT_TOKENS: "${LLM_CONTEXT_TOKENS:-8192}"
       MEETIVE_OWN_VLLM: "1"
       MEETIVE_API_KEYS_FILE: /run/secrets/internal_key
       VLLM_API_KEY_FILE: /run/secrets/vllm_key
@@ -131,3 +144,6 @@ secrets:
     file: ./secrets/vllm_key.txt
   whisper_key:
     file: ./secrets/whisper_key.txt
+  realtime_key:
+    # Existing Audio-only installations need no additional file. Read only when configured above.
+    file: ${REALTIME_KEY_FILE:-./secrets/whisper_key.txt}

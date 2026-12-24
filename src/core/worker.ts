@@ -16,6 +16,7 @@ import { MeetingStore } from "./store.ts";
 import { wavHeader, writeAll } from "./audio.ts";
 import { exportBundle, importBundle } from "./bundle.ts";
 import { RemoteTranscriber, SummaryClient } from "../inference/provider.ts";
+import { LiveCaptions } from "../inference/live.ts";
 import { VllmSummaryClient } from "../inference/vllm.ts";
 import { WhisperApiTranscriber } from "../inference/whisper-api.ts";
 import {
@@ -85,6 +86,27 @@ config.localCompute = normalizeLocalCompute(config.localCompute);
 let summarySettingsGeneration = 0;
 const stores = new Map<string, MeetingStore>();
 let active: { store: MeetingStore; stream_id: string } | null = null;
+const captions = new Map<string, { store: MeetingStore; live: LiveCaptions }>();
+// The partial line currently shows a preview result rather than live text.
+let previewShown = false;
+// A Realtime-only server refused previews for this recording.
+let previewRejected: string | null = null;
+
+function stopCaptions(sid: string) {
+  const session = captions.get(sid);
+  if (!session) return;
+  session.live.stop();
+  if (session.live.idle) captions.delete(sid);
+}
+
+function cancelCaptions(store?: MeetingStore) {
+  for (const [sid, session] of captions) {
+    if (store && store !== session.store) continue;
+    session.live.cancel();
+    captions.delete(sid);
+    event({ type: "partial", meeting_id: session.store.meeting.id, text: "" });
+  }
+}
 // An attached audio file being written; mutually exclusive with live capture.
 let importing: { store: MeetingStore; stream_id: string } | null = null;
 let sttBusy = false,
@@ -263,6 +285,26 @@ const readableError = (e: unknown) => {
   );
 };
 
+async function serverTranscription(
+  task: NonNullable<ReturnType<MeetingStore["claimUnit"]>>,
+  signal: AbortSignal,
+) {
+  const { request, pcm } = task;
+  const live = captions.get(request.stream_id)?.live;
+  const backup = request.purpose === "final" ? await live?.take(request) : null;
+  if (live?.idle) captions.delete(request.stream_id);
+  signal.throwIfAborted();
+  if (backup && !backup.audio) return backup.result;
+  try {
+    return await new RemoteTranscriber({
+      serverUrl: config.serverUrl, apiKey: config.apiKey,
+    }).transcribe(request, pcm, signal, !!backup);
+  } catch (error) {
+    if (signal.aborted || !backup) throw error;
+    return backup.result;
+  }
+}
+
 async function transcribe(
   s: MeetingStore,
   task: NonNullable<ReturnType<MeetingStore["claimUnit"]>>,
@@ -295,24 +337,31 @@ async function transcribe(
               apiKey: config.whisperApiKey!,
               model: config.whisperModel!,
             }).transcribe(task.request, task.pcm, controller.signal)
-          : await new RemoteTranscriber({
-              serverUrl: config.serverUrl,
-              apiKey: config.apiKey,
-            }).transcribe(task.request, task.pcm, controller.signal);
-    if (stopping || detaching.has(s)) return;
+          : await serverTranscription(task, controller.signal);
+    if (stopping || detaching.has(s) || controller.signal.aborted) return;
     if (preview) {
-      if (active?.stream_id === task.request.stream_id)
+      if (active?.stream_id === task.request.stream_id &&
+          !captions.get(active.stream_id)?.live.showingLive) {
+        previewShown = true;
         event({
           type: "partial",
           meeting_id: s.meeting.id,
           text: result.segments.map((x) => x.text).join(" "),
         });
+      }
     } else {
       s.acceptStt(task.request, result);
-      event({ type: "partial", meeting_id: s.meeting.id, text: "" });
+      // Clear a preview of the just-stored speech, but never live text.
+      if (active?.stream_id === task.request.stream_id &&
+          (previewShown || !captions.get(active.stream_id)?.live.showingLive)) {
+        previewShown = false;
+        event({ type: "partial", meeting_id: s.meeting.id, text: "" });
+      }
       changed(s.meeting.id);
     }
   } catch (e) {
+    if (preview && e instanceof Error && e.message.includes("PREVIEW_UNAVAILABLE"))
+      previewRejected = task.request.stream_id;
     if (!preview && !stopping && !detaching.has(s)) {
       s.failUnit(task.request, readableError(e));
       if (s.meeting.stt_mode !== "local" && transient(e))
@@ -363,8 +412,12 @@ async function tickStt() {
         return;
       }
     }
+    const live = active && captions.get(active.stream_id)?.live;
     if (
       active &&
+      !live?.showingLive &&
+      live?.previewAllowed !== false &&
+      previewRejected !== active.stream_id &&
       Date.now() - previewAt >= 2000 &&
       // Each preview re-sends the open tail; for a third-party API this is opt-in.
       (active.store.meeting.stt_mode !== "openai" || config.whisperPreview)
@@ -520,18 +573,34 @@ const methods: Record<string, (...args: any[]) => any> = {
     const s = get(mid);
     const stream_id = s.start();
     active = { store: s, stream_id };
+    if (s.meeting.stt_mode === "server" && config.serverUrl && config.apiKey) {
+      const live = new LiveCaptions(
+        { serverUrl: config.serverUrl, apiKey: config.apiKey },
+        (text) => {
+          if (active?.stream_id !== stream_id) return;
+          previewShown = false;
+          event({ type: "partial", meeting_id: mid, text });
+        },
+      );
+      captions.set(stream_id, { store: s, live });
+    }
     changed(mid);
     return { stream_id };
   },
   appendPcm: (sid: string, bytes: Uint8Array) => {
     if (!active || active.stream_id !== sid)
       throw new Error("활성 녹음이 아닙니다.");
-    return active.store.append(sid, bytes);
+    const boundaries: number[] = [];
+    const saved = active.store.append(sid, bytes, boundaries);
+    captions.get(sid)?.live.append(bytes, boundaries);
+    return saved;
   },
   stopCapture: (sid: string, reason?: string) => {
     if (!active || active.stream_id !== sid) return;
     const s = active.store;
     s.stop(sid, reason);
+    stopCaptions(sid);
+    event({ type: "partial", meeting_id: s.meeting.id, text: "" });
     previewController?.abort();
     active = null;
     changed(s.meeting.id);
@@ -540,6 +609,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     if (!active || active.stream_id !== sid) return;
     const s = active.store;
     s.pause(sid);
+    stopCaptions(sid);
     previewController?.abort();
     active = null;
     event({ type: "partial", meeting_id: s.meeting.id, text: "" });
@@ -651,10 +721,14 @@ const methods: Record<string, (...args: any[]) => any> = {
       (serverChanged &&
         (patch.summaryProvider ?? config.summaryProvider) === "meetive");
     Object.assign(config, patch);
-    if (serverChanged)
+    if (serverChanged) {
+      cancelCaptions();
+      previewRejected = null;
+      if (active?.store.meeting.stt_mode === "server") previewController?.abort();
       for (const s of stores.values())
         if (!detaching.has(s) && s.meeting.stt_mode === "server")
           s.retryTranscription();
+    }
     if (patch.whisperPreview === false && active?.store.meeting.stt_mode === "openai") {
       previewController?.abort();
       event({ type: "partial", meeting_id: active.store.meeting.id, text: "" });
@@ -931,6 +1005,7 @@ const methods: Record<string, (...args: any[]) => any> = {
       throw new Error("오디오 파일 첨부를 취소한 뒤 삭제하세요.");
     if (exporting.has(s)) throw new Error("내보내기가 끝난 뒤 삭제하세요.");
     detaching.add(s);
+    cancelCaptions(s);
     try {
       const pending = [...controllers].filter(([, task]) => task.store === s);
       for (const [controller] of pending) controller.abort();
@@ -962,6 +1037,7 @@ const methods: Record<string, (...args: any[]) => any> = {
   },
   shutdown: () => {
     stopping = true;
+    cancelCaptions();
     compute.close();
     diagnosticController?.abort();
     clearInterval(sttTimer);

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import { WebSocketServer } from "ws";
+import { createServer } from "node:http";
 import { once } from "node:events";
 import { MODEL_CATALOG } from "../src/inference/manifest.ts";
 
@@ -28,7 +29,9 @@ async function client(t: TestContext, serverUrl = "") {
     for (const item of pending.values()) { clearTimeout(item.timeout); item.reject(error); }
     pending.clear();
   });
+  const partials: string[] = [];
   worker.on("message", message => {
+    if (message.event?.type === "partial") partials.push(message.event.text);
     if (message.ready) { clearTimeout(deadline); readyResolve(); return; }
     const item = pending.get(message.id);
     if (!item) return;
@@ -52,7 +55,7 @@ async function client(t: TestContext, serverUrl = "") {
     }
   });
   await ready;
-  return {rpc};
+  return {rpc, partials};
 }
 const create = (title: string, mode = "local") => ({title, stt_mode: mode, auto_summary: false, glossary: []});
 
@@ -180,4 +183,223 @@ test("detaching cancels only the target inference and reattachment recovers queu
   assert.equal(restored.segments.length, 0);
   assert.deepEqual(restored.gaps, []);
   await assert.rejects(rpc("reattachMeeting", directory), /경로/);
+});
+
+for (const mode of ["both", "audio-down", "realtime-only", "realtime-disconnected", "legacy"]) {
+  test(`server capture routes one final result through Meetive (${mode})`, async t => {
+    const http = createServer((request, response) => {
+      assert.equal(request.url, "/v1/capabilities");
+      assert.equal(request.headers.authorization, "Bearer test-key");
+      response.end(JSON.stringify({
+        protocol_version: 1,
+        ...(mode === "legacy" ? {} : {stt_audio: mode !== "realtime-only", stt_realtime: true}),
+      }));
+    });
+    const sockets = new WebSocketServer({server: http});
+    let live = 0, final = 0;
+    sockets.on("connection", (socket, req) => {
+      assert.equal(req.headers.authorization, "Bearer test-key");
+      if (req.url === "/v1/stt/live") {
+        live++;
+        let samples = 0;
+        socket.on("message", (bytes, binary) => {
+          if (binary) {
+            samples += (bytes as Buffer).length / 2;
+            socket.send(JSON.stringify({type: "partial", text: "임시 자막"}));
+            if (mode === "realtime-disconnected") socket.close();
+          } else {
+            assert.equal(JSON.parse(bytes.toString()).type, "end");
+            socket.send(JSON.stringify({
+              type: "done", text: "실시간 완료", sample_count: samples,
+              model_info: {model: "live", engine: "vllm/realtime", revision: "1"},
+            }));
+          }
+        });
+        return;
+      }
+      assert.equal(req.url, "/v1/stt");
+      let start: any;
+      socket.on("message", (bytes, binary) => {
+        if (binary) return;
+        const data = JSON.parse(bytes.toString());
+        if (data.type === "start") { start = data; return; }
+        assert.equal(start.purpose, "final");
+        final++;
+        if (mode === "audio-down") {
+          assert.equal(req.headers["x-meetive-features"], "realtime-backup");
+          socket.send(JSON.stringify({error: {code: "STT_UNAVAILABLE"}}));
+          return;
+        }
+        socket.send(JSON.stringify({
+          type: "result", job_id: start.job_id, attempt_generation: start.attempt_generation,
+          segments: [{start_sample: 0, end_sample: 8000, text: "파일 완료", timing_precision_ms: 20}],
+          model_info: {model: "audio", engine: "audio", revision: "1"},
+        }));
+      });
+    });
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    t.after(() => {
+      for (const socket of sockets.clients) socket.terminate();
+      sockets.close();
+      http.closeAllConnections();
+      http.close();
+    });
+    const address = http.address();
+    assert.ok(address && typeof address !== "string");
+    const {rpc, partials} = await client(t, `http://127.0.0.1:${address.port}`);
+    const mid = (await rpc("createMeeting", create("routing", "server"))).meeting.id;
+    const {stream_id} = await rpc("startCapture", mid);
+    await rpc("appendPcm", stream_id, Buffer.alloc(16000, 12));
+    const deadline = Date.now() + 10000;
+    if (mode !== "legacy") {
+      while (!partials.includes("임시 자막") && Date.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(partials.includes("임시 자막"));
+      assert.equal((await rpc("getMeeting", mid)).segments.length, 0);
+    }
+    await rpc("stopCapture", stream_id);
+    let detail = await rpc("getMeeting", mid);
+    while (detail.meeting.pending_units && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      detail = await rpc("getMeeting", mid);
+    }
+    assert.equal(detail.meeting.pending_units, 0);
+    assert.equal(detail.segments.length, 1);
+    const usingLive = mode === "audio-down" || mode === "realtime-only";
+    assert.equal(detail.segments[0].text, usingLive ? "실시간 완료" : "파일 완료");
+    assert.equal(live, mode === "legacy" ? 0 : 1);
+    assert.equal(final, mode === "realtime-only" ? 0 : 1);
+  });
+}
+
+test("Realtime-only: split a PCM frame at the exact VAD boundary and keep each final once", async t => {
+  const http = createServer((_request, response) => {
+    response.end(JSON.stringify({protocol_version: 1, stt_realtime: true, stt_audio: false}));
+  });
+  const sockets = new WebSocketServer({server: http});
+  const received: Buffer[] = [];
+  sockets.on("connection", (socket, request) => {
+    assert.equal(request.url, "/v1/stt/live");
+    const frames: Buffer[] = [];
+    socket.on("message", (data, binary) => {
+      if (binary) return frames.push(data as Buffer);
+      const pcm = Buffer.concat(frames);
+      received.push(pcm);
+      socket.send(JSON.stringify({
+        type: "done", text: "구간" + received.length, sample_count: pcm.length / 2,
+        model_info: {model: "live", engine: "vllm/realtime", revision: "1"},
+      }));
+    });
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  t.after(() => {
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    http.closeAllConnections();
+    http.close();
+  });
+  const address = http.address();
+  assert.ok(address && typeof address !== "string");
+  const {rpc} = await client(t, `http://127.0.0.1:${address.port}`);
+  const mid = (await rpc("createMeeting", create("boundaries", "server"))).meeting.id;
+  const {stream_id} = await rpc("startCapture", mid);
+  const pcm = Buffer.concat([Buffer.alloc(16000, 8), Buffer.alloc(25600), Buffer.alloc(6400, 5)]);
+  for (let i = 0; i < pcm.length; i += 16000)
+    await rpc("appendPcm", stream_id, pcm.subarray(i, i + 16000));
+  await rpc("pauseCapture", stream_id);
+  const deadline = Date.now() + 10000;
+  let detail = await rpc("getMeeting", mid);
+  while (detail.meeting.pending_units && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    detail = await rpc("getMeeting", mid);
+  }
+  assert.deepEqual(received.map(bytes => bytes.length), [41600, 6400]);
+  assert.deepEqual(Buffer.concat(received), pcm);
+  assert.deepEqual(detail.segments.map((item: {text: string}) => item.text), ["구간1", "구간2"]);
+  assert.equal(detail.segments[0].end_sample, 20800);
+  assert.equal(detail.segments[1].start_sample, 20800);
+});
+
+for (const audio of [true, false]) {
+  test(`commit-only Realtime model: ${audio ? "Audio preview takes over" : "Realtime-only sends no previews"}`, async t => {
+    const http = createServer((_request, response) => {
+      response.end(JSON.stringify({protocol_version: 1, stt_realtime: true, stt_audio: audio}));
+    });
+    const sockets = new WebSocketServer({server: http});
+    const purposes: string[] = [];
+    sockets.on("connection", (socket, req) => {
+      // Like gpt-4o-transcribe with turn detection off: no text before commit.
+      if (req.url === "/v1/stt/live") return;
+      let start: any;
+      socket.on("message", (bytes, binary) => {
+        if (binary) return;
+        const data = JSON.parse(bytes.toString());
+        if (data.type === "start") { start = data; purposes.push(data.purpose); return; }
+        socket.send(JSON.stringify({
+          type: "result", job_id: start.job_id, attempt_generation: start.attempt_generation,
+          segments: [{start_sample: start.owned_start_sample, end_sample: start.owned_end_sample,
+                      text: "오디오 미리보기", timing_precision_ms: 20}],
+          model_info: {model: "audio", engine: "audio", revision: "1"},
+        }));
+      });
+    });
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    t.after(() => {
+      for (const socket of sockets.clients) socket.terminate();
+      sockets.close();
+      http.closeAllConnections();
+      http.close();
+    });
+    const address = http.address();
+    assert.ok(address && typeof address !== "string");
+    const {rpc, partials} = await client(t, `http://127.0.0.1:${address.port}`);
+    const mid = (await rpc("createMeeting", create("commit-only", "server"))).meeting.id;
+    const {stream_id} = await rpc("startCapture", mid);
+    for (let i = 0; i < 6; i++) await rpc("appendPcm", stream_id, Buffer.alloc(16000, 12));
+    const deadline = Date.now() + 6000;
+    while (!partials.includes("오디오 미리보기") && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(partials.includes("오디오 미리보기"), audio);
+    assert.equal(purposes.includes("preview"), audio);
+    await rpc("stopCapture", stream_id);
+  });
+}
+
+test("a Realtime-only server that refuses previews gets no more for that recording", async t => {
+  // The capabilities probe fails, so the desktop cannot know Audio is missing.
+  const http = createServer((_request, response) => { response.statusCode = 503; response.end("{}"); });
+  const sockets = new WebSocketServer({server: http});
+  let previews = 0;
+  sockets.on("connection", socket => {
+    socket.on("message", (bytes, binary) => {
+      if (binary) return;
+      const data = JSON.parse(bytes.toString());
+      if (data.type !== "start") return;
+      if (data.purpose === "preview") previews++;
+      socket.send(JSON.stringify({error: {code: "PREVIEW_UNAVAILABLE", retryable: false}}));
+      socket.close(4400);
+    });
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  t.after(() => {
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    http.closeAllConnections();
+    http.close();
+  });
+  const address = http.address();
+  assert.ok(address && typeof address !== "string");
+  const {rpc} = await client(t, `http://127.0.0.1:${address.port}`);
+  const mid = (await rpc("createMeeting", create("refused-preview", "server"))).meeting.id;
+  const {stream_id} = await rpc("startCapture", mid);
+  for (let i = 0; i < 12; i++) {
+    await rpc("appendPcm", stream_id, Buffer.alloc(16000, 12));
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  assert.equal(previews, 1);
+  await rpc("stopCapture", stream_id);
 });

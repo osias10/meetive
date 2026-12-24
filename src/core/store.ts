@@ -395,7 +395,7 @@ export class MeetingStore {
     }
     return writer;
   }
-  append(sid: string, pcm: Uint8Array): { total_samples: number } {
+  append(sid: string, pcm: Uint8Array, boundaries?: number[]): { total_samples: number } {
     if (
       !(pcm instanceof Uint8Array) ||
       pcm.length === 0 ||
@@ -448,6 +448,7 @@ export class MeetingStore {
       for (const c of cuts) this.addUnit(sid, c.start, c.end, c.forced);
     });
     writer.count += samples;
+    if (boundaries) for (const cut of cuts) boundaries.push(cut.end);
     return { total_samples: start + samples };
   }
   private addUnit(sid: string, start: number, end: number, forced = false) {

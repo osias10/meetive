@@ -189,7 +189,7 @@ def register_dashboard(app, authenticate):
     def local_status(kind):
         engine = getattr(app.state, f"{kind}_engine")
         gate = getattr(app.state, f"{kind}_gate")
-        external = settings.whisper_url if kind == "stt" else settings.llm_url
+        external = (settings.whisper_url or settings.realtime_url) if kind == "stt" else settings.llm_url
         owner = getattr(engine, "owner", None)
         ready = bool(engine and engine.ready and (owner is None or owner.alive()))
         return ServiceStatus(
