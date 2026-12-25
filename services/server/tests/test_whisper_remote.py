@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from meeting_server.app import create_app
 from meeting_server.contracts import SttStart
 from meeting_server.errors import ServiceError
-from meeting_server.whisper_remote import RemoteWhisperStt
+from meeting_server.whisper_remote import RemoteWhisperStt, mapped_output, trimmed
 
 
 def remote_settings(settings):
@@ -67,7 +67,7 @@ async def test_remote_whisper_plain_json_fallback_and_upstream_failure(settings,
     try:
         output = await engine.transcribe(b"\x01\x00" * request.sample_count, request)
         assert formats == ["verbose_json", "json"]
-        assert output.segments[0].needs_review
+        assert not output.segments[0].needs_review
         assert output.segments[0].text == "회의를 시작합니다."
     finally:
         await engine.close()
@@ -137,7 +137,7 @@ async def test_rejected_temperature_retries_minimal_json_and_remembers(settings,
         for _ in range(2):
             result = await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, request)
             assert result.segments[0].start_sample == 8000
-            assert result.segments[0].needs_review
+            assert not result.segments[0].needs_review
     finally:
         await engine.close()
     assert len(requests) == 3
@@ -161,6 +161,17 @@ async def engine_with(settings, handler):
 def context_request(stt_start):
     # 0.5 s of neighbouring audio before the owned range.
     return SttStart.model_validate({**stt_start, "owned_start_sample": 8000, "glossary": ["Meetive"]})
+
+
+@pytest.mark.parametrize("before,after", [(8000, 0), (0, 8000), (8000, 8000)])
+def test_text_only_result_is_flagged_only_with_neighbouring_audio(stt_start, before, after):
+    request = SttStart.model_validate({**stt_start, "owned_start_sample": before,
+                                       "owned_end_sample": 32000 - after, "sample_count": 32000})
+    _, alone = trimmed(bytes(64000), request)
+    for target, flagged in ((request, True), (alone, False)):
+        output = mapped_output({"text": "발언"}, target)
+        assert [s.needs_review for s in output.segments + output.raw_segments] == [flagged] * 2
+        assert (output.segments[0].start_sample, output.segments[0].end_sample) == (before, 32000 - after)
 
 
 async def test_format_rejection_keeps_glossary_and_trims(settings, stt_start):
@@ -236,7 +247,7 @@ async def test_ignored_verbose_json_never_keeps_neighbouring_audio(settings, stt
         for _ in range(2):
             result = await engine.transcribe(bytes(16000) + b"\x01\x00" * 8000, context_request(stt_start))
             assert [s.text for s in result.segments] == ["발언"]
-            assert result.segments[0].start_sample == 8000 and result.segments[0].needs_review
+            assert result.segments[0].start_sample == 8000 and not result.segments[0].needs_review
     finally:
         await engine.close()
     assert len(requests) == 3

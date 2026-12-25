@@ -88,12 +88,14 @@ def mapped_output(value: object, request: SttStart) -> TranscriptionOutput:
             raise invalid_output()
         if full_text.strip():
             # Plain JSON has no timestamps. Keep the whole text and flag its
-            # ownership as uncertain when overlap context was sent.
+            # ownership as uncertain only when overlap context was sent.
+            context = (input_start < request.owned_start_sample or
+                       input_end > request.owned_end_sample)
             raw.append(SttSegment(start_sample=input_start, end_sample=input_end,
-                                  text=full_text, timing_precision_ms=1000, needs_review=True))
+                                  text=full_text, timing_precision_ms=1000, needs_review=context))
             owned.append(SttSegment(start_sample=request.owned_start_sample,
                                     end_sample=request.owned_end_sample, text=full_text.strip(),
-                                    timing_precision_ms=1000, needs_review=True))
+                                    timing_precision_ms=1000, needs_review=context))
     elif parts != []:
         raise invalid_output()
     return TranscriptionOutput(owned, raw)

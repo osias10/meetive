@@ -97,7 +97,7 @@ STT wrapper는 받은 PCM을 메모리에서 WAV로 변환하여 `POST /v1/audio
 {"type":"result","job_id":"unit-uuid","attempt_generation":1,"segments":[{"start_sample":1600,"end_sample":24000,"text":"일정을 확인하겠습니다.","timing_precision_ms":1000,"needs_review":false}],"model_info":{"engine":"openai-compatible/audio-transcriptions","model":"large-v3-turbo","revision":"unknown"}}
 ```
 
-외부 Whisper의 segment timestamp를 sample 좌표로 바꾸고 소유 구간과 교차하는 부분만 남깁니다. 경계를 넘는 segment에는 `needs_review=true`를 붙입니다. plain JSON처럼 timestamp가 없으면 전체 소유 구간에 배치하고 검토 필요로 표시합니다. `timing_precision_ms`는 제공한 시간 표현의 해상도이며 실제 인식 오차 보증이 아닙니다. 로컬 faster-whisper 경로는 word timestamp의 중간점으로 소유 구간을 결정합니다.
+외부 Whisper의 segment timestamp를 sample 좌표로 바꾸고 소유 구간과 교차하는 부분만 남깁니다. 경계를 넘는 segment에는 `needs_review=true`를 붙입니다. plain JSON처럼 timestamp가 없으면 소유 구간만 보내 전체 소유 구간에 배치하며, 앞뒤 문맥이 섞인 결과에만 `needs_review=true`를 붙입니다. `timing_precision_ms`는 제공한 시간 표현의 해상도이며 실제 인식 오차 보증이 아닙니다. 로컬 faster-whisper 경로는 word timestamp의 중간점으로 소유 구간을 결정합니다.
 
 응답에는 선택 배열 `raw_segments`도 포함됩니다. 구조는 `segments`와 같지만 word 소유 구간으로 자르기 전 모델의 전체 `segment.text`를 공백까지 보존합니다. 시간은 절대 sample 좌표로 변환하고 실제 전송된 입력 구간 안으로만 제한합니다. `segments`는 소유 구간, `raw_segments`는 문맥을 포함한 입력 구간으로 각각 검증합니다. PC는 원래 응답을 보관해 경계의 모호한 발언을 다시 검토할 수 있습니다. 서버는 이 원래 출력 역시 요청 중 메모리에서만 유지하며 파일이나 결과 cache로 저장하지 않습니다. 원래 출력을 제공하지 않는 호환 엔진은 필드를 생략하며 null을 보내지 않습니다.
 

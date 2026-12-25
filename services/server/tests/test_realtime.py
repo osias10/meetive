@@ -104,7 +104,7 @@ async def test_live_before_end_and_replay(settings, headers, stt_start, protocol
                 await ws.send('{"type":"end"}')
                 final = json.loads(await ws.recv())
                 assert final["model_info"]["engine"] == protocol + "/realtime"
-                assert final["segments"][0]["needs_review"]
+                assert not final["segments"][0]["needs_review"]
                 assert final["segments"][0]["start_sample"] == 8000
                 assert final["segments"][0]["text"] == "완료"
             assert received == [pcm if protocol == "vllm" else pcm + pcm[:8000]] * 2
