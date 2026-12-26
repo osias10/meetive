@@ -12,7 +12,7 @@ import {
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { cpus, totalmem } from "node:os";
-import { MeetingStore } from "./store.ts";
+import { MeetingStore, UnreadableAudioError } from "./store.ts";
 import { wavHeader, writeAll } from "./audio.ts";
 import { exportBundle, importBundle } from "./bundle.ts";
 import { RemoteTranscriber, SummaryClient } from "../inference/provider.ts";
@@ -35,6 +35,7 @@ import {
   normalizeSummaryInterval,
 } from "../shared/summary-settings.ts";
 import { summaryConnectionError } from "../shared/summary-errors.ts";
+import { sttErrorText } from "../shared/stt-errors.ts";
 import {
   renderMinutesHtml,
   renderPrintDocument,
@@ -233,6 +234,28 @@ const state = (): AppState => ({
   importing_meeting_id: importing?.store.meeting.id ?? null,
   version: config.appVersion ?? "dev",
 });
+const notified = new WeakMap<MeetingStore, number>();
+/** Meetings whose last claim failed; their queue cannot be served, so previews go on. */
+const unclaimable = new WeakSet<MeetingStore>();
+/** One broken meeting must not stop the others, nor repeat its notice on every tick. */
+function skipMeeting(s: MeetingStore, error: unknown) {
+  if (error instanceof UnreadableAudioError) {
+    // Already recorded on the meeting, which shows the affected time range.
+    changed(s.meeting.id);
+    return;
+  }
+  const now = Date.now();
+  if (now - (notified.get(s) ?? -Infinity) < 60_000) return;
+  notified.set(s, now);
+  let name = "일부 회의";
+  try {
+    name = `'${s.meeting.title}' 회의`;
+  } catch {}
+  event({
+    type: "status",
+    message: `${name}를 처리하지 못했습니다. ${readableError(error)}`,
+  });
+}
 const readableError = (e: unknown) => {
   const code = e instanceof Error ? e.message : "알 수 없는 오류";
   const map: Record<string, string> = {
@@ -363,7 +386,7 @@ async function transcribe(
     if (preview && e instanceof Error && e.message.includes("PREVIEW_UNAVAILABLE"))
       previewRejected = task.request.stream_id;
     if (!preview && !stopping && !detaching.has(s)) {
-      s.failUnit(task.request, readableError(e));
+      s.failUnit(task.request, sttErrorText(e) ?? readableError(e));
       if (s.meeting.stt_mode !== "local" && transient(e))
         s.db
           .prepare(
@@ -381,12 +404,31 @@ async function transcribe(
     if (previewController === controller) previewController = undefined;
   }
 }
+const sttConfigured = (s: MeetingStore) =>
+  s.meeting.stt_mode === "local"
+    ? models.status().ready
+    : s.meeting.stt_mode === "openai"
+      ? !!config.whisperUrl
+      : !!config.serverUrl && !!config.apiKey;
+/** Whether the next tick would transcribe stored speech of this meeting. */
+function speechWaiting(s: MeetingStore): boolean {
+  try {
+    return (
+      !detaching.has(s) &&
+      !unclaimable.has(s) &&
+      sttConfigured(s) &&
+      s.hasClaimableUnit
+    );
+  } catch {
+    return false;
+  }
+}
 async function tickStt() {
   if (stopping || modelMutationBusy) return;
   if (sttBusy) {
     if (
       previewController &&
-      [...stores.values()].some((s) => s.meeting.pending_units > 0)
+      [...stores.values()].some(speechWaiting)
     )
       previewController.abort();
     return;
@@ -397,36 +439,42 @@ async function tickStt() {
       (s, i, a): s is MeetingStore => !!s && a.indexOf(s) === i,
     )) {
       if (detaching.has(s)) continue;
-      if (
-        s.meeting.stt_mode === "local"
-          ? !models.status().ready
-          : s.meeting.stt_mode === "openai"
-            ? !config.whisperUrl
-            : !config.serverUrl || !config.apiKey
-      )
+      let task: ReturnType<MeetingStore["claimUnit"]>;
+      try {
+        if (!sttConfigured(s)) continue;
+        task = s.claimUnit();
+        unclaimable.delete(s);
+      } catch (e) {
+        unclaimable.add(s);
+        skipMeeting(s, e);
         continue;
-      const task = s.claimUnit();
+      }
       if (task) {
         changed(s.meeting.id);
         await transcribe(s, task);
         return;
       }
     }
-    const live = active && captions.get(active.stream_id)?.live;
-    if (
-      active &&
-      !live?.showingLive &&
-      live?.previewAllowed !== false &&
-      previewRejected !== active.stream_id &&
-      Date.now() - previewAt >= 2000 &&
-      // Each preview re-sends the open tail; for a third-party API this is opt-in.
-      (active.store.meeting.stt_mode !== "openai" || config.whisperPreview)
-    ) {
-      const p = active.store.preview(active.stream_id);
-      if (p) {
-        previewAt = Date.now();
-        await transcribe(active.store, p, true);
-      }
+    if (!active) return;
+    const { store, stream_id } = active;
+    const live = captions.get(stream_id)?.live;
+    let p: ReturnType<MeetingStore["preview"]> = null;
+    try {
+      if (
+        !live?.showingLive &&
+        live?.previewAllowed !== false &&
+        previewRejected !== stream_id &&
+        Date.now() - previewAt >= 2000 &&
+        // Each preview re-sends the open tail; for a third-party API this is opt-in.
+        (store.meeting.stt_mode !== "openai" || config.whisperPreview)
+      )
+        p = store.preview(stream_id);
+    } catch (e) {
+      skipMeeting(store, e);
+    }
+    if (p) {
+      previewAt = Date.now();
+      await transcribe(store, p, true);
     }
   } catch (e) {
     event({ type: "status", message: readableError(e) });
@@ -440,23 +488,29 @@ async function tickSummary() {
   try {
     for (const s of stores.values()) {
       if (detaching.has(s)) continue;
-      const w = s.work;
-      if (
-        (config.summaryProvider === "vllm"
-          ? !config.vllmUrl || !config.vllmModel
-          : !config.serverUrl || !config.apiKey) &&
-        s.db.prepare("SELECT 1 FROM segments LIMIT 1").get()
-      )
+      let task: ReturnType<MeetingStore["prepareSummary"]>;
+      try {
+        const w = s.work;
+        if (
+          (config.summaryProvider === "vllm"
+            ? !config.vllmUrl || !config.vllmModel
+            : !config.serverUrl || !config.apiKey) &&
+          s.db.prepare("SELECT 1 FROM segments LIMIT 1").get()
+        )
+          continue;
+        const lastStarted = summaryAt.get(s.meeting.id);
+        if (
+          !w.final_requested &&
+          !w.manual_requested &&
+          lastStarted !== undefined &&
+          Date.now() - lastStarted < config.summaryIntervalSeconds! * 1000
+        )
+          continue;
+        task = s.prepareSummary();
+      } catch (e) {
+        skipMeeting(s, e);
         continue;
-      const lastStarted = summaryAt.get(s.meeting.id);
-      if (
-        !w.final_requested &&
-        !w.manual_requested &&
-        lastStarted !== undefined &&
-        Date.now() - lastStarted < config.summaryIntervalSeconds! * 1000
-      )
-        continue;
-      const task = s.prepareSummary();
+      }
       if (!task) continue;
       summaryAt.set(s.meeting.id, Date.now());
       changed(s.meeting.id);

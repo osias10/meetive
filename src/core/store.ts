@@ -103,6 +103,19 @@ function preserveUnverifiedTail(file: string, samples: number) {
   }
 }
 
+/** Nothing but speech whose audio file is missing, truncated or locked was waiting. */
+export class UnreadableAudioError extends Error {}
+const UNREADABLE = "녹음 파일을 읽지 못해";
+const CLAIMABLE =
+  "FROM units u JOIN streams s ON s.id=u.stream_id WHERE u.state IN ('pending','retry') AND u.available_at<=? AND s.state!='importing' AND (s.state!='open' OR s.total_samples>=u.end_sample+16000)";
+const clock = (ms: number) => {
+  const seconds = Math.floor(ms / 1000);
+  const two = (n: number) => String(n).padStart(2, "0");
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return `${hours ? `${hours}:${two(minutes)}` : minutes}:${two(seconds % 60)}`;
+};
+
 export class MeetingStore {
   readonly db: DatabaseSync;
   readonly directory: string;
@@ -223,6 +236,11 @@ export class MeetingStore {
     const failed = Number(
       this.one("SELECT count(*) n FROM units WHERE state='failed'")!.n,
     );
+    // Kept only on the units, so it neither hides nor is hidden by any other error.
+    const lost = this.rows(
+      "SELECT u.error FROM units u JOIN streams s ON s.id=u.stream_id WHERE u.state IN ('failed','retry') AND u.error LIKE ? ORDER BY s.start_ms,u.start_sample",
+      `${UNREADABLE}%`,
+    );
     const running = Number(
       this.one("SELECT count(*) n FROM units WHERE state='running'")!.n,
     );
@@ -263,7 +281,14 @@ export class MeetingStore {
               : m.summary_revision
                 ? "current"
                 : "waiting",
-      error: m.error ?? work.error ?? null,
+      error:
+        [
+          lost[0]?.error,
+          lost.length > 1 && `읽지 못한 구간은 모두 ${lost.length}개입니다.`,
+          m.error ?? work.error,
+        ]
+          .filter(Boolean)
+          .join(" ") || null,
     };
   }
   get work() {
@@ -742,22 +767,40 @@ export class MeetingStore {
         );
       });
     }
-    for (const stream of this.rows(
-      "SELECT * FROM streams WHERE state='open'",
-    )) {
+    const interrupted = this.rows("SELECT * FROM streams WHERE state='open'");
+    for (const stream of interrupted) {
       const end = this.one(
         "SELECT coalesce(max(start_sample+samples),0) n FROM chunks WHERE stream_id=?",
         stream.id,
       )!.n;
       this.run("UPDATE streams SET total_samples=? WHERE id=?", end, stream.id);
-      this.stop(stream.id, "앱 종료로 녹음이 중단되었습니다.");
     }
+    this.discardLostUnits();
+    for (const stream of interrupted)
+      this.stop(stream.id, "앱 종료로 녹음이 중단되었습니다.");
     this.run(
       "UPDATE units SET state='pending',generation=generation+1,available_at=0 WHERE state='running'",
     );
     this.run(
       "UPDATE work SET state='idle',generation=generation+1 WHERE state='running'",
     );
+  }
+  /** Audio lost in a crash leaves queued units past the end of the recording. */
+  private discardLostUnits() {
+    const total = "(SELECT total_samples FROM streams WHERE id=units.stream_id)";
+    this.transaction(() => {
+      const errors = this.rows(
+        `SELECT error FROM units WHERE state!='done' AND end_sample>${total}`,
+      ).map((unit) => unit.error);
+      this.run(
+        `DELETE FROM units WHERE state!='done' AND start_sample>=${total}`,
+      );
+      this.run(
+        `UPDATE units SET end_sample=${total},state='pending',generation=generation+1,attempts=0,available_at=0,error=NULL WHERE state!='done' AND end_sample>${total}`,
+      );
+      const shown = this.getMeta<{ error?: string }>("meeting")?.error;
+      if (shown && errors.includes(shown)) this.updateMeeting({ error: null });
+    });
   }
   readRange(sid: string, start: number, end: number): Buffer {
     if (
@@ -786,14 +829,42 @@ export class MeetingStore {
     if (cursor !== end) throw new Error("녹음 구간이 누락되었습니다.");
     return Buffer.concat(parts);
   }
+  /** False for units that failed or are waiting for a retry. */
+  get hasClaimableUnit(): boolean {
+    return !!this.one(`SELECT 1 ${CLAIMABLE} LIMIT 1`, Date.now());
+  }
+  /**
+   * Units with unreadable audio are failed together on the way to the next readable
+   * one, so a damaged file delays neither this meeting's other speech nor other meetings.
+   */
   claimUnit(): { request: SttRequest; pcm: Buffer } | null {
-    const unit = this.one(
-      "SELECT u.*,s.total_samples,s.state stream_state FROM units u JOIN streams s ON s.id=u.stream_id WHERE u.state IN ('pending','retry') AND u.available_at<=? AND s.state!='importing' AND (s.state!='open' OR s.total_samples>=u.end_sample+16000) ORDER BY s.start_ms,u.start_sample LIMIT 1",
+    const lost: Row[] = [];
+    let unit: Row | undefined;
+    let audio: ReturnType<MeetingStore["unitAudio"]> = null;
+    for (const next of this.rows(
+      `SELECT u.*,s.total_samples,s.start_ms ${CLAIMABLE} ORDER BY s.start_ms,u.start_sample LIMIT 500`,
       Date.now(),
-    );
-    if (!unit) return null;
-    const start = Math.max(0, unit.start_sample - SAMPLE_RATE);
-    const end = Math.min(unit.total_samples, unit.end_sample + SAMPLE_RATE);
+    )) {
+      audio = this.unitAudio(next);
+      if (audio) {
+        unit = next;
+        break;
+      }
+      lost.push(next);
+    }
+    if (lost.length)
+      this.transaction(() => {
+        for (const item of lost)
+          this.recordFailure(
+            item,
+            `${UNREADABLE} ${clock(item.start_ms + item.start_sample / 16)}~${clock(item.start_ms + item.end_sample / 16)} 구간을 인식하지 못했습니다. 파일이 없거나 손상되었을 수 있습니다.`,
+          );
+      });
+    if (!unit || !audio) {
+      if (lost.length) throw new UnreadableAudioError(UNREADABLE);
+      return null;
+    }
+    const { start, end, pcm } = audio;
     const request: SttRequest = {
       type: "start",
       job_id: unit.id,
@@ -808,12 +879,27 @@ export class MeetingStore {
       language: "ko",
       glossary: this.meeting.glossary,
     };
-    const pcm = this.readRange(unit.stream_id, start, end);
     this.run(
       "UPDATE units SET state='running',generation=generation+1 WHERE id=?",
       unit.id,
     );
     return { request, pcm };
+  }
+  private unitAudio(
+    unit: Row,
+  ): { start: number; end: number; pcm: Buffer } | null {
+    // Damage may be limited to the neighbouring context, so the unit alone is enough.
+    for (const context of [SAMPLE_RATE, 0]) {
+      const start = Math.max(0, unit.start_sample - context);
+      const end = context
+        ? Math.min(unit.total_samples, unit.end_sample + context)
+        : unit.end_sample;
+      if (end < unit.end_sample) continue;
+      try {
+        return { start, end, pcm: this.readRange(unit.stream_id, start, end) };
+      } catch {}
+    }
+    return null;
   }
   preview(sid: string): { request: SttRequest; pcm: Buffer } | null {
     const s = this.one(
@@ -918,16 +1004,19 @@ export class MeetingStore {
       u.state !== "running"
     )
       return;
-    const n = u.attempts + 1;
+    this.recordFailure(u, message);
+    this.updateMeeting({ error: message });
+  }
+  private recordFailure(unit: Row, message: string) {
+    const n = unit.attempts + 1;
     this.run(
       "UPDATE units SET state=?,attempts=?,available_at=?,error=? WHERE id=?",
       n >= 3 ? "failed" : "retry",
       n,
       Date.now() + [2000, 5000, 15000][Math.min(n - 1, 2)],
       message,
-      u.id,
+      unit.id,
     );
-    this.updateMeeting({ error: message });
   }
   retryTranscription() {
     this.run(

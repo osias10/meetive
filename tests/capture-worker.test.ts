@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -8,9 +8,12 @@ import { WebSocketServer } from "ws";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { MODEL_CATALOG } from "../src/inference/manifest.ts";
+import { MeetingStore } from "../src/core/store.ts";
+import { DatabaseSync } from "node:sqlite";
 
-async function client(t: TestContext, serverUrl = "") {
+async function client(t: TestContext, serverUrl = "", prepare?: (meetings: string) => void) {
   const root = mkdtempSync(join(tmpdir(), "meetive-capture-worker-"));
+  prepare?.(join(root, "meetings"));
   const worker = new Worker(new URL("../src/core/worker.ts", import.meta.url), {
     execArgv: ["--experimental-transform-types"],
     workerData: {
@@ -30,7 +33,9 @@ async function client(t: TestContext, serverUrl = "") {
     pending.clear();
   });
   const partials: string[] = [];
+  const notices: string[] = [];
   worker.on("message", message => {
+    if (message.event?.type === "status") notices.push(message.event.message);
     if (message.event?.type === "partial") partials.push(message.event.text);
     if (message.ready) { clearTimeout(deadline); readyResolve(); return; }
     const item = pending.get(message.id);
@@ -55,7 +60,7 @@ async function client(t: TestContext, serverUrl = "") {
     }
   });
   await ready;
-  return {rpc, partials};
+  return {rpc, partials, notices};
 }
 const create = (title: string, mode = "local") => ({title, stt_mode: mode, auto_summary: false, glossary: []});
 
@@ -402,4 +407,195 @@ test("a Realtime-only server that refuses previews gets no more for that recordi
   }
   assert.equal(previews, 1);
   await rpc("stopCapture", stream_id);
+});
+
+function speech(on = true): Buffer {
+  const pcm = Buffer.alloc(16_000);
+  if (on) for (let i = 0; i < 8_000; i++) pcm.writeInt16LE(Math.round(6_000 * Math.sin(i / 9)), i * 2);
+  return pcm;
+}
+async function sttServer(t: TestContext, reply: (start: any) => unknown, delay: number | ((start: any) => number) = 0) {
+  const server = new WebSocketServer({port: 0, host: "127.0.0.1"});
+  await once(server, "listening");
+  server.on("connection", (socket, request) => {
+    if (!request.url!.endsWith("/v1/stt")) { socket.close(1011); return; }
+    let start: any;
+    socket.on("message", (data, binary) => {
+      if (binary) return;
+      const message = JSON.parse(data.toString());
+      if (message.type === "start") start = message;
+      if (message.type === "end") setTimeout(() => socket.send(JSON.stringify(reply(start))), typeof delay === "number" ? delay : delay(start));
+    });
+  });
+  t.after(() => { for (const socket of server.clients) socket.terminate(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  return `http://127.0.0.1:${address.port}`;
+}
+const spoken = (start: any) => ({
+  type: "result", job_id: start.job_id, attempt_generation: start.attempt_generation,
+  segments: [{start_sample: start.owned_start_sample, end_sample: start.owned_end_sample, text: "발언", timing_precision_ms: 1000}],
+  model_info: {engine: "test", model: "test", revision: "test"},
+});
+async function until(check: () => Promise<boolean>) {
+  for (const limit = Date.now() + 60_000; Date.now() < limit;) {
+    if (await check()) return;
+    await new Promise(resolveWait => setTimeout(resolveWait, 100));
+  }
+  assert.fail("condition was not reached");
+}
+
+/** A paused meeting whose stored audio was cut short, with a long queue inside the lost part. */
+function damagedMeeting(meetings: string) {
+  // Sorts first, so it is claimed before meetings created later.
+  const directory = join(meetings, "00000000-damaged");
+  const store = new MeetingStore(directory, {title: "damaged", stt_mode: "server", auto_summary: false, glossary: []});
+  const stream = store.start();
+  for (let i = 0; i < 12; i++) store.append(stream, speech(i % 6 < 4));
+  store.pause(stream);
+  const insert = store.db.prepare("INSERT INTO units(id,stream_id,start_sample,end_sample) VALUES(?,?,?,?)");
+  store.db.exec("BEGIN");
+  for (let i = 0; i < 300; i++) insert.run(`lost-${i}`, stream, 80_000 + i * 10, 80_010 + i * 10);
+  store.db.exec("COMMIT");
+  store.close();
+  const file = join(directory, "audio", readdirSync(join(directory, "audio"))[0]);
+  truncateSync(file, Math.floor(statSync(file).size / 3));
+}
+
+test("a damaged recording neither blocks other meetings nor cancels their previews", async t => {
+  // Slower than the 250 ms tick that cancels a preview when stored speech is waiting.
+  const url = await sttServer(t, spoken, 700);
+  const {rpc, notices, partials} = await client(t, url, damagedMeeting);
+  const healthy = (await rpc("createMeeting", create("healthy", "server"))).meeting.id;
+  const {stream_id} = await rpc("startCapture", healthy);
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", stream_id, speech());
+  await until(async () => partials.includes("발언"));
+  await rpc("stopCapture", stream_id);
+  const find = async (title: string) => (await rpc("getState")).meetings.find((m: {title: string}) => m.title === title);
+  await until(async () => (await find("healthy")).pending_units === 0);
+  assert.equal((await find("healthy")).error, null);
+  await until(async () => (await find("damaged")).transcription_state === "error");
+  assert.match((await find("damaged")).error, /녹음 파일을 읽지 못해 \d+:\d\d~\d+:\d\d 구간/);
+  // Failed units stay queued on that meeting; a new recording still gets previews.
+  partials.length = 0;
+  const live = (await rpc("createMeeting", create("live", "server"))).meeting.id;
+  const recording = await rpc("startCapture", live);
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", recording.stream_id, speech());
+  await until(async () => partials.includes("발언"));
+  await rpc("stopCapture", recording.stream_id);
+  assert.deepEqual(notices, []);
+});
+
+test("speech recorded after the damage in the same meeting is recognized", async t => {
+  const url = await sttServer(t, spoken, 700);
+  const {rpc} = await client(t, url, damagedMeeting);
+  const mid = (await rpc("getState")).meetings[0].id;
+  const {stream_id} = await rpc("startCapture", mid);
+  for (let i = 0; i < 10; i++) await rpc("appendPcm", stream_id, speech(i < 5));
+  await until(async () => (await rpc("getMeeting", mid)).segments.some((s: {stream_id: string}) => s.stream_id === stream_id));
+  await rpc("stopCapture", stream_id);
+});
+
+test("a meeting with a broken database is reported once and skipped", async t => {
+  const url = await sttServer(t, start => ({...spoken(start), segments: []}));
+  let broken = "";
+  const {rpc, notices} = await client(t, url, meetings => {
+    broken = join(meetings, "00000000-broken");
+    new MeetingStore(broken, {title: "broken", stt_mode: "server", auto_summary: false, glossary: []}).close();
+  });
+  const rename = (directory: string, from: string, to: string) => {
+    const db = new DatabaseSync(join(directory, "meeting.sqlite"));
+    try { db.exec(`PRAGMA busy_timeout=5000; ALTER TABLE ${from} RENAME TO ${to}`); } finally { db.close(); }
+  };
+  const mid = (await rpc("createMeeting", create("healthy", "server"))).meeting.id;
+  // Both the speech and the summary loop reach the broken meeting first.
+  rename(broken, "work", "work_gone");
+  try {
+    const {stream_id} = await rpc("startCapture", mid);
+    for (let i = 0; i < 4; i++) await rpc("appendPcm", stream_id, speech(false));
+    await rpc("stopCapture", stream_id);
+    await until(async () => (await rpc("getMeeting", mid)).meeting.pending_units === 0);
+    await rpc("requestSummary", mid, true, false);
+    await until(async () => (await rpc("getMeeting", mid)).meeting.minutes_state === "review_ready");
+    await new Promise(resolveWait => setTimeout(resolveWait, 1_500));
+    assert.equal(notices.length, 1, notices.join("\n"));
+    assert.match(notices[0], /회의를 처리하지 못했습니다/);
+  } finally {
+    rename(broken, "work_gone", "work");
+  }
+});
+
+test("a meeting that cannot be updated does not cancel previews of another", async t => {
+  const url = await sttServer(t, spoken, 700);
+  const {rpc, partials, notices} = await client(t, url, meetings => {
+    const store = new MeetingStore(join(meetings, "00000000-readonly"), {title: "readonly", stt_mode: "server", auto_summary: false, glossary: []});
+    const stream = store.start();
+    for (let i = 0; i < 4; i++) store.append(stream, speech());
+    store.stop(stream);
+    store.db.exec("CREATE TRIGGER full BEFORE UPDATE OF state ON units BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    store.close();
+  });
+  const mid = (await rpc("createMeeting", create("live", "server"))).meeting.id;
+  const {stream_id} = await rpc("startCapture", mid);
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", stream_id, speech());
+  await until(async () => partials.includes("발언"));
+  await rpc("stopCapture", stream_id);
+  assert.equal(notices.length, 1, notices.join("\n"));
+});
+
+test("a database failure while recording does not flood notices", async t => {
+  const url = await sttServer(t, spoken);
+  let meetings = "";
+  const {rpc, notices} = await client(t, url, directory => { meetings = directory; });
+  const mid = (await rpc("createMeeting", create("live", "server"))).meeting.id;
+  const {stream_id} = await rpc("startCapture", mid);
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", stream_id, speech());
+  const db = new DatabaseSync(join(meetings, readdirSync(meetings)[0], "meeting.sqlite"));
+  try {
+    db.exec("PRAGMA busy_timeout=5000; ALTER TABLE work RENAME TO work_gone");
+    await new Promise(resolveWait => setTimeout(resolveWait, 3_000));
+    db.exec("ALTER TABLE work_gone RENAME TO work");
+  } finally { db.close(); }
+  assert.equal(notices.length, 1, notices.join("\n"));
+  await rpc("stopCapture", stream_id);
+});
+
+test("finished speech still cancels a slow preview after a brief storage failure", async t => {
+  let slow = false, slowPreviews = 0;
+  const url = await sttServer(t, spoken, start => {
+    if (!slow || start.purpose !== "preview") return 0;
+    slowPreviews++;
+    return 30_000;
+  });
+  let meetings = "";
+  const {rpc, notices} = await client(t, url, directory => { meetings = directory; });
+  const mid = (await rpc("createMeeting", create("live", "server"))).meeting.id;
+  const {stream_id} = await rpc("startCapture", mid);
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", stream_id, speech());
+  const db = new DatabaseSync(join(meetings, readdirSync(meetings)[0], "meeting.sqlite"));
+  try {
+    db.exec("PRAGMA busy_timeout=5000; ALTER TABLE chunks RENAME TO chunks_gone");
+    await until(async () => notices.length === 1);
+    slow = true;
+    db.exec("ALTER TABLE chunks_gone RENAME TO chunks");
+  } finally { db.close(); }
+  await until(async () => slowPreviews === 1);
+  const started = Date.now();
+  for (let i = 0; i < 5; i++) await rpc("appendPcm", stream_id, speech(false));
+  await until(async () => (await rpc("getMeeting", mid)).segments.length > 0);
+  assert.ok(Date.now() - started < 20_000, "the final result waited for the preview");
+  await rpc("stopCapture", stream_id);
+});
+
+test("a rejected speech result is not reported as a summary problem", async t => {
+  const url = await sttServer(t, () => ({error: {code: "INVALID_MODEL_OUTPUT", message: "x", retryable: true}}));
+  const {rpc} = await client(t, url);
+  const mid = (await rpc("createMeeting", create("speech error", "server"))).meeting.id;
+  const {stream_id} = await rpc("startCapture", mid);
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", stream_id, speech(i < 4));
+  await rpc("stopCapture", stream_id);
+  let error: string | null = null;
+  await until(async () => !!(error = (await rpc("getMeeting", mid)).meeting.error));
+  assert.match(error!, /음성 인식 결과/);
+  assert.doesNotMatch(error!, /요약/);
 });

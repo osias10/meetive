@@ -1,9 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, readdirSync } from "node:fs";
+import {
+  closeSync,
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  existsSync,
+  readdirSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { MeetingStore } from "../src/core/store.ts";
+import { MeetingStore, UnreadableAudioError } from "../src/core/store.ts";
 import { normalizeWhisperJson } from "../src/inference/local.ts";
 import { exportBundle, importBundle } from "../src/core/bundle.ts";
 import type { SttResult, SummaryResult } from "../src/shared/contracts.ts";
@@ -570,4 +580,159 @@ test.after(() => {
     } catch {}
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+const audioFile = (store: MeetingStore, stream: string) =>
+  join(
+    store.directory,
+    String(
+      store.db.prepare("SELECT path FROM chunks WHERE stream_id=?").get(stream)!
+        .path,
+    ),
+  );
+const retryNow = (store: MeetingStore) =>
+  store.db.prepare("UPDATE units SET available_at=0").run();
+
+test("damaged audio costs only the units inside it", () => {
+  const { root, store } = setup();
+  const file = audioFile(store, capture(store, 22));
+  const copy = join(root, "copy.wav");
+  copyFileSync(file, copy);
+  // Units are 0-20 s and 20-22 s. Half a second of the first unit's context survives.
+  truncateSync(file, 44 + 20.5 * 32_000);
+  const { task } = recognize(store);
+  assert.equal(task.request.input_start_sample, 0);
+  assert.equal(task.request.sample_count, 320_000);
+  assert.equal(task.pcm.length, 640_000);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.throws(() => store.claimUnit(), UnreadableAudioError);
+    assert.equal(store.claimUnit(), null, "the next claim must move on");
+    retryNow(store);
+  }
+  assert.equal(store.claimUnit(), null, "a lost unit is not retried forever");
+  assert.equal(store.meeting.transcription_state, "error");
+  assert.match(store.meeting.error!, /0:20~0:22 구간/);
+  copyFileSync(copy, file);
+  store.retry();
+  recognize(store);
+  assert.equal(store.meeting.error, null);
+  assert.equal(store.meeting.transcription_state, "complete");
+});
+
+test("a later success does not hide an unreadable recording", () => {
+  const { store } = setup();
+  truncateSync(audioFile(store, capture(store)), 44);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.throws(() => store.claimUnit(), UnreadableAudioError);
+    retryNow(store);
+  }
+  const lost = store.meeting.error!;
+  assert.match(lost, /녹음 파일을 읽지 못해/);
+  capture(store);
+  recognize(store);
+  assert.equal(store.meeting.error, lost);
+
+  // The lost unit may stay forever, so newer problems have to remain visible too.
+  store.requestSummary(true, true);
+  const task = store.prepareSummary()!;
+  store.failSummary(task, "요약 서버 인증 실패");
+  assert.equal(store.meeting.error, `${lost} 요약 서버 인증 실패`);
+  store.stop(store.start(), "마이크 연결이 끊겼습니다.");
+  assert.equal(store.meeting.error, `${lost} 마이크 연결이 끊겼습니다.`);
+  capture(store);
+  store.failUnit(store.claimUnit()!.request, "인식 서버에 연결할 수 없습니다.");
+  assert.equal(store.meeting.error, `${lost} 인식 서버에 연결할 수 없습니다.`);
+});
+
+test("lost audio does not replace an error that needs action", () => {
+  const { store } = setup();
+  capture(store);
+  truncateSync(audioFile(store, capture(store)), 44);
+  const auth = "인식 서버 인증에 실패했습니다. API 키를 확인하세요.";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    store.failUnit(store.claimUnit()!.request, auth);
+    // The damaged unit is always reached after the readable one.
+    assert.throws(() => store.claimUnit(), UnreadableAudioError);
+    assert.match(store.meeting.error!, /^녹음 파일을 읽지 못해/);
+    assert.ok(store.meeting.error!.endsWith(auth));
+    retryNow(store);
+  }
+  assert.equal(store.claimUnit(), null);
+  assert.ok(store.meeting.error!.endsWith(auth));
+});
+
+test("unreadable units are failed together on the way to readable speech", () => {
+  const { store } = setup();
+  const damaged = capture(store);
+  const insert = store.db.prepare(
+    "INSERT INTO units(id,stream_id,start_sample,end_sample) VALUES(?,?,?,?)",
+  );
+  for (let i = 0; i < 40; i++) insert.run(`lost-${i}`, damaged, i, i + 1);
+  truncateSync(audioFile(store, damaged), 44);
+  const live = capture(store);
+  const { task } = recognize(store);
+  assert.equal(task.request.stream_id, live);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    retryNow(store);
+    assert.throws(() => store.claimUnit(), UnreadableAudioError);
+  }
+  assert.equal(store.hasClaimableUnit, false);
+  assert.match(store.meeting.error!, /읽지 못한 구간은 모두 41개입니다/);
+});
+
+test("recovery clears the notice of a unit it removes", () => {
+  const { store } = setup();
+  const stream = capture(store);
+  recognize(store);
+  // As left by an older version: the next unit starts past the recovered end.
+  store.db
+    .prepare(
+      "INSERT INTO units(id,stream_id,start_sample,end_sample) VALUES('past',?,32000,48000)",
+    )
+    .run(stream);
+  const past = store.db.prepare("SELECT * FROM units WHERE id='past'").get()!;
+  store.db.prepare("UPDATE units SET state='running' WHERE id='past'").run();
+  store.failUnit(
+    { job_id: "past", attempt_generation: past.generation } as never,
+    "INVALID_STT_REQUEST",
+  );
+  assert.equal(store.meeting.error, "INVALID_STT_REQUEST");
+  store.recover();
+  assert.equal(store.meeting.error, null);
+  assert.equal(store.meeting.transcription_state, "complete");
+});
+
+test("recovery drops queued units whose audio was lost in the crash", () => {
+  const { store } = setup();
+  const stream = store.start();
+  for (let i = 0; i < 24; i++) {
+    const pcm = Buffer.alloc(16_000);
+    if (i % 6 < 4)
+      for (let j = 0; j < 8_000; j++)
+        pcm.writeInt16LE(Math.round(6_000 * Math.sin(j / 9)), j * 2);
+    store.append(stream, pcm);
+  }
+  const file = audioFile(store, stream);
+  for (const writer of (
+    store as unknown as { writers: Map<string, { fd: number }> }
+  ).writers.values())
+    closeSync(writer.fd);
+  store.db.close();
+  // Three seconds reached the disk; the rest of the file reads back as zeros.
+  const bytes = readFileSync(file);
+  writeFileSync(file, bytes.fill(0, 44 + 3 * 32_000));
+  const recovered = new MeetingStore(store.directory);
+  fixtures.at(-1)!.store = recovered;
+  recovered.recover();
+  assert.equal(recovered.meeting.total_samples, 48_000);
+  let cursor = 0;
+  for (const unit of recovered.db
+    .prepare("SELECT start_sample,end_sample FROM units ORDER BY start_sample")
+    .all()) {
+    assert.equal(unit.start_sample, cursor);
+    cursor = Number(unit.end_sample);
+  }
+  assert.equal(cursor, 48_000);
+  while (recovered.meeting.pending_units) recognize(recovered);
+  assert.equal(recovered.meeting.transcription_state, "complete");
 });
