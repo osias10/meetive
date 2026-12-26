@@ -258,8 +258,31 @@ export interface ClientSettings {
     recommended_model_id: string;
   };
 }
+/** Work in progress on a meeting that is not being recorded right now. */
+export interface MeetingProcessing {
+  /** Recognition of stored audio; null once no audio is left to recognize. */
+  speech: {
+    /** Audio dealt with so far, including parts given up after repeated failures. */
+    done_samples: number;
+    total_samples: number;
+    state: "running" | "retrying" | "waiting";
+    /** Epoch milliseconds; null while this app session has not begun yet. */
+    started_at: number | null;
+    /** Estimate from the speed so far; null until enough audio was recognized. */
+    remaining_ms: number | null;
+  } | null;
+  /** Minutes that follow the recognition above or an explicit request. */
+  minutes: {
+    /** Share of the transcript already covered, 0 to 1. */
+    fraction: number;
+    state: "running" | "retrying" | "waiting";
+    started_at: number;
+  } | null;
+}
 export interface AppState {
   meetings: Meeting[];
+  /** By meeting id; meetings without unfinished work are absent. */
+  processing: Record<string, MeetingProcessing>;
   settings: ClientSettings;
   active_stream_id: string | null;
   active_meeting_id: string | null;
@@ -287,6 +310,8 @@ export type ExportKind = "audio" | "transcript" | "minutes" | "bundle";
 export interface MeetingDesktopBridge {
   getState(): Promise<AppState>;
   getMeeting(meeting_id: string): Promise<MeetingDetail>;
+  /** Tells which meeting is open, so its stored speech is served first; null for none. */
+  viewMeeting(meeting_id: string | null): Promise<void>;
   createMeeting(input: CreateMeetingInput): Promise<MeetingDetail>;
   startCapture(meeting_id: string): Promise<{ stream_id: string }>;
   appendPcm(

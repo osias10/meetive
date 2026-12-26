@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { cpus, totalmem } from "node:os";
 import { MeetingStore, UnreadableAudioError } from "./store.ts";
 import { wavHeader, writeAll } from "./audio.ts";
+import { ProcessingTracker } from "./progress.ts";
 import { exportBundle, importBundle } from "./bundle.ts";
 import { RemoteTranscriber, SummaryClient } from "../inference/provider.ts";
 import { LiveCaptions } from "../inference/live.ts";
@@ -46,6 +47,7 @@ import type {
   AppEvent,
   CreateMeetingInput,
   ClientSettings,
+  Meeting,
   SttMode,
   LocalDiagnostic,
 } from "../shared/contracts.ts";
@@ -85,8 +87,27 @@ config.whisperModel ??= "";
 config.whisperPreview = config.whisperPreview === true;
 config.localCompute = normalizeLocalCompute(config.localCompute);
 let summarySettingsGeneration = 0;
+/** Oldest meeting first: loaded in that order, and new ones are appended. */
 const stores = new Map<string, MeetingStore>();
-let active: { store: MeetingStore; stream_id: string } | null = null;
+/** The id is kept because the database of a meeting may become unreadable. */
+interface OpenStream {
+  store: MeetingStore;
+  stream_id: string;
+  meeting_id: string;
+}
+let active: OpenStream | null = null;
+/** The meeting open on screen. */
+let viewed: string | null = null;
+/**
+ * One request runs at a time and may take many seconds, so a long backlog must not
+ * keep the user waiting: live capture first, then the open meeting, then the oldest.
+ */
+const servingOrder = () =>
+  new Set(
+    [active?.store, stores.get(viewed ?? ""), ...stores.values()].filter(
+      (s) => s !== undefined,
+    ),
+  );
 const captions = new Map<string, { store: MeetingStore; live: LiveCaptions }>();
 // The partial line currently shows a preview result rather than live text.
 let previewShown = false;
@@ -109,7 +130,7 @@ function cancelCaptions(store?: MeetingStore) {
   }
 }
 // An attached audio file being written; mutually exclusive with live capture.
-let importing: { store: MeetingStore; stream_id: string } | null = null;
+let importing: OpenStream | null = null;
 let sttBusy = false,
   summaryBusy = false,
   previewAt = 0;
@@ -160,6 +181,26 @@ const compute = new LocalComputeManager({
 void compute.refresh().then(() => {
   if (!stopping) changed();
 });
+/**
+ * The same for minutes, except that requested ones precede automatic updates:
+ * during a recording those never end, while a request is a limited amount of work.
+ */
+function summaryOrder(): MeetingStore[] {
+  const requested: MeetingStore[] = [];
+  const automatic: MeetingStore[] = [];
+  for (const s of servingOrder()) {
+    let work: MeetingStore["work"] | undefined;
+    try {
+      work = s.work;
+    } catch {}
+    (work?.final_requested || work?.manual_requested
+      ? requested
+      : automatic
+    ).push(s);
+  }
+  return [...requested, ...automatic];
+}
+const found: { store: MeetingStore; meeting: Meeting }[] = [];
 for (const root of new Set([...config.storageRoots, config.storageDirectory])) {
   let directories;
   try {
@@ -180,7 +221,7 @@ for (const root of new Set([...config.storageRoots, config.storageDirectory])) {
     try {
       const s = new MeetingStore(path);
       s.recover();
-      stores.set(s.meeting.id, s);
+      found.push({ store: s, meeting: s.meeting });
     } catch {
       event({
         type: "status",
@@ -190,6 +231,9 @@ for (const root of new Set([...config.storageRoots, config.storageDirectory])) {
     }
   }
 }
+// Folder names are random, so their order says nothing about age.
+found.sort((a, b) => a.meeting.created_at.localeCompare(b.meeting.created_at));
+for (const { store, meeting } of found) stores.set(meeting.id, store);
 const get = (mid: string) => {
   const s = stores.get(mid);
   if (!s) throw new Error("회의를 찾을 수 없습니다.");
@@ -224,14 +268,61 @@ const settings = (): ClientSettings => ({
           : "whisper-tiny-q5_1",
   },
 });
+const summaryConfigured = () =>
+  config.summaryProvider === "vllm"
+    ? !!config.vllmUrl && !!config.vllmModel
+    : !!config.serverUrl && !!config.apiKey;
+const progress = new ProcessingTracker();
+/** Display only: a meeting that cannot be read simply shows no progress. */
+function processing(): AppState["processing"] {
+  const result: AppState["processing"] = {};
+  for (const [mid, s] of stores) {
+    if (s === active?.store || s === importing?.store) continue;
+    try {
+      const work = progress.of(s, summaryConfigured());
+      if (work) result[mid] = work;
+    } catch {}
+  }
+  return result;
+}
+/** Minutes left unfinished earlier are shown again once they can go on. */
+function resumeMinutes(s: MeetingStore) {
+  try {
+    progress.minutesResumed(s);
+  } catch {}
+}
+for (const s of stores.values()) resumeMinutes(s);
+/** A changed model gives failed work of every meeting another chance. */
+function retryAll() {
+  for (const s of stores.values())
+    if (!detaching.has(s)) {
+      s.retry();
+      resumeMinutes(s);
+    }
+}
+const readable = new WeakMap<MeetingStore, Meeting>();
+/** One unreadable meeting must not keep the window from showing all the others. */
+function overview(s: MeetingStore): Meeting[] {
+  try {
+    const meeting = s.meeting;
+    readable.set(s, meeting);
+    return [meeting];
+  } catch {
+    const last = readable.get(s);
+    return last
+      ? [{ ...last, error: "회의 파일을 읽지 못했습니다. 디스크 연결을 확인하세요." }]
+      : [];
+  }
+}
 const state = (): AppState => ({
   meetings: [...stores.values()]
-    .map((s) => s.meeting)
+    .flatMap(overview)
     .sort((a, b) => b.created_at.localeCompare(a.created_at)),
+  processing: processing(),
   settings: settings(),
   active_stream_id: active?.stream_id ?? null,
-  active_meeting_id: active?.store.meeting.id ?? null,
-  importing_meeting_id: importing?.store.meeting.id ?? null,
+  active_meeting_id: active?.meeting_id ?? null,
+  importing_meeting_id: importing?.meeting_id ?? null,
   version: config.appVersion ?? "dev",
 });
 const notified = new WeakMap<MeetingStore, number>();
@@ -335,7 +426,10 @@ async function transcribe(
 ) {
   const controller = new AbortController();
   const completed = trackInference(s, controller);
+  const samples =
+    task.request.owned_end_sample - task.request.owned_start_sample;
   if (preview) previewController = controller;
+  else progress.claimed(s);
   try {
     if (s.meeting.stt_mode === "local" && !models.status().ready)
       throw new Error("MODEL_NOT_INSTALLED");
@@ -374,6 +468,7 @@ async function transcribe(
       }
     } else {
       s.acceptStt(task.request, result);
+      progress.finished(s, samples, true);
       // Clear a preview of the just-stored speech, but never live text.
       if (active?.stream_id === task.request.stream_id &&
           (previewShown || !captions.get(active.stream_id)?.live.showingLive)) {
@@ -386,6 +481,7 @@ async function transcribe(
     if (preview && e instanceof Error && e.message.includes("PREVIEW_UNAVAILABLE"))
       previewRejected = task.request.stream_id;
     if (!preview && !stopping && !detaching.has(s)) {
+      progress.finished(s, samples, false);
       s.failUnit(task.request, sttErrorText(e) ?? readableError(e));
       if (s.meeting.stt_mode !== "local" && transient(e))
         s.db
@@ -424,7 +520,11 @@ function speechWaiting(s: MeetingStore): boolean {
   }
 }
 async function tickStt() {
-  if (stopping || modelMutationBusy) return;
+  if (stopping) return;
+  if (modelMutationBusy) {
+    if (progress.idle()) changed();
+    return;
+  }
   if (sttBusy) {
     if (
       previewController &&
@@ -435,9 +535,7 @@ async function tickStt() {
   }
   sttBusy = true;
   try {
-    for (const s of [active?.store, ...stores.values()].filter(
-      (s, i, a): s is MeetingStore => !!s && a.indexOf(s) === i,
-    )) {
+    for (const s of servingOrder()) {
       if (detaching.has(s)) continue;
       let task: ReturnType<MeetingStore["claimUnit"]>;
       try {
@@ -455,6 +553,7 @@ async function tickStt() {
         return;
       }
     }
+    if (progress.idle()) changed();
     if (!active) return;
     const { store, stream_id } = active;
     const live = captions.get(stream_id)?.live;
@@ -486,15 +585,13 @@ async function tickSummary() {
   if (summaryBusy || stopping) return;
   summaryBusy = true;
   try {
-    for (const s of stores.values()) {
+    for (const s of summaryOrder()) {
       if (detaching.has(s)) continue;
       let task: ReturnType<MeetingStore["prepareSummary"]>;
       try {
         const w = s.work;
         if (
-          (config.summaryProvider === "vllm"
-            ? !config.vllmUrl || !config.vllmModel
-            : !config.serverUrl || !config.apiKey) &&
+          !summaryConfigured() &&
           s.db.prepare("SELECT 1 FROM segments LIMIT 1").get()
         )
           continue;
@@ -575,8 +672,10 @@ async function tickSummary() {
           if (
             settingsGeneration !== summarySettingsGeneration &&
             s.retrySummary()
-          )
+          ) {
+            resumeMinutes(s);
             summaryAt.delete(s.meeting.id);
+          }
         }
       } finally {
         if (!stopping && !detaching.has(s)) changed(s.meeting.id);
@@ -596,6 +695,9 @@ const summaryTimer = setInterval(() => void tickSummary(), 1000);
 const methods: Record<string, (...args: any[]) => any> = {
   getState: state,
   getMeeting: (mid: string) => get(mid).detail(),
+  viewMeeting: (mid: unknown) => {
+    viewed = typeof mid === "string" ? mid : null;
+  },
   createMeeting: (input: CreateMeetingInput) => {
     if (
       typeof input.title !== "string" ||
@@ -626,7 +728,8 @@ const methods: Record<string, (...args: any[]) => any> = {
       );
     const s = get(mid);
     const stream_id = s.start();
-    active = { store: s, stream_id };
+    active = { store: s, stream_id, meeting_id: mid };
+    progress.reset(s);
     if (s.meeting.stt_mode === "server" && config.serverUrl && config.apiKey) {
       const live = new LiveCaptions(
         { serverUrl: config.serverUrl, apiKey: config.apiKey },
@@ -657,6 +760,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     event({ type: "partial", meeting_id: s.meeting.id, text: "" });
     previewController?.abort();
     active = null;
+    progress.reset(s);
     changed(s.meeting.id);
   },
   pauseCapture: (sid: string) => {
@@ -666,6 +770,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     stopCaptions(sid);
     previewController?.abort();
     active = null;
+    progress.reset(s);
     event({ type: "partial", meeting_id: s.meeting.id, text: "" });
     changed(s.meeting.id);
   },
@@ -692,7 +797,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     if (exporting.has(s))
       throw new Error("내보내기가 끝난 뒤 오디오 파일을 첨부하세요.");
     const stream_id = s.startImport();
-    importing = { store: s, stream_id };
+    importing = { store: s, stream_id, meeting_id: mid };
     changed(mid);
     return { stream_id };
   },
@@ -706,7 +811,7 @@ const methods: Record<string, (...args: any[]) => any> = {
       // A failed block leaves no half-written import behind.
       job.store.abortImport(sid);
       importing = null;
-      changed(job.store.meeting.id);
+      changed(job.meeting_id);
       throw error;
     }
   },
@@ -721,7 +826,7 @@ const methods: Record<string, (...args: any[]) => any> = {
       throw error;
     } finally {
       importing = null;
-      changed(job.store.meeting.id);
+      changed(job.meeting_id);
     }
   },
   cancelImport: (sid: string) => {
@@ -729,7 +834,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     if (!job || job.stream_id !== sid) return;
     job.store.abortImport(sid);
     importing = null;
-    changed(job.store.meeting.id);
+    changed(job.meeting_id);
   },
   editSegment: (mid: string, sid: string, revision: number, text: string) => {
     get(mid).editSegment(sid, revision, text);
@@ -741,6 +846,7 @@ const methods: Record<string, (...args: any[]) => any> = {
   },
   requestSummary: (mid: string, final: boolean, partial = false) => {
     get(mid).requestSummary(final, partial);
+    progress.minutesRequested(get(mid));
     summaryAt.delete(mid);
     changed(mid);
   },
@@ -750,6 +856,7 @@ const methods: Record<string, (...args: any[]) => any> = {
   },
   retryMeeting: (mid: string) => {
     get(mid).retry();
+    progress.minutesRequested(get(mid));
     summaryAt.delete(mid);
     changed(mid);
   },
@@ -794,8 +901,10 @@ const methods: Record<string, (...args: any[]) => any> = {
     if (summaryChanged) {
       summarySettingsGeneration++;
       for (const s of stores.values())
-        if (!detaching.has(s) && s.retrySummary())
+        if (!detaching.has(s) && s.retrySummary()) {
+          resumeMinutes(s);
           summaryAt.delete(s.meeting.id);
+        }
     }
     changed();
     return settings();
@@ -806,7 +915,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     modelMutationBusy = true;
     try {
       await models.download(() => changed(), undefined, modelId);
-      for (const s of stores.values()) if (!detaching.has(s)) s.retry();
+      retryAll();
     } finally {
       modelMutationBusy = false;
       changed();
@@ -818,7 +927,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     modelMutationBusy = true;
     try {
       await models.import(path, () => changed(), modelId);
-      for (const s of stores.values()) if (!detaching.has(s)) s.retry();
+      retryAll();
     } finally {
       modelMutationBusy = false;
       changed();
@@ -830,7 +939,7 @@ const methods: Record<string, (...args: any[]) => any> = {
     models.select(modelId);
     config.localModelId = models.manifest.id;
     compute.resetFailure();
-    for (const s of stores.values()) if (!detaching.has(s)) s.retry();
+    retryAll();
     changed();
     return settings();
   },

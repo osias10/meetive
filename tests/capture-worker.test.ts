@@ -599,3 +599,112 @@ test("a rejected speech result is not reported as a summary problem", async t =>
   assert.match(error!, /음성 인식 결과/);
   assert.doesNotMatch(error!, /요약/);
 });
+
+test("the app state follows attached files from waiting to the last recognized part", async t => {
+  const url = await sttServer(t, spoken, 150);
+  const {rpc} = await client(t, url);
+  const ids: string[] = [];
+  for (const title of ["first", "second"]) {
+    const mid = (await rpc("createMeeting", create(title, "server"))).meeting.id;
+    ids.push(mid);
+    const {stream_id} = await rpc("startImport", mid);
+    // Four seconds of speech with a one second pause each, so there are several parts.
+    for (let i = 0; i < 6; i++)
+      await rpc("importPcm", stream_id, Buffer.concat([...Array(8).fill(speech()), speech(false), speech(false)]));
+    assert.equal((await rpc("getState")).processing[mid], undefined, "the attachment itself is shown by the window");
+    await rpc("finishImport", stream_id);
+  }
+  const total = 30 * 16_000;
+  const seen = new Map<string, number[]>(ids.map(mid => [mid, []]));
+  let waitedForOther = false;
+  await until(async () => {
+    const {processing} = await rpc("getState");
+    for (const mid of ids) {
+      const speechWork = processing[mid]?.speech;
+      if (!speechWork) continue;
+      assert.equal(speechWork.total_samples, total);
+      if (speechWork.state === "running") assert.ok(Math.abs(Date.now() - speechWork.started_at) < 60_000);
+      seen.get(mid)!.push(speechWork.done_samples);
+    }
+    if (processing[ids[0]!]?.speech?.state === "running" && processing[ids[1]!]?.speech?.state === "waiting") waitedForOther = true;
+    return !Object.keys(processing).length;
+  });
+  assert.ok(waitedForOther);
+  for (const values of seen.values()) {
+    assert.ok(new Set(values).size >= 3, `progress moved: ${values}`);
+    assert.deepEqual(values, values.toSorted((a, b) => a - b), "progress never goes back");
+  }
+  for (const mid of ids) assert.equal((await rpc("getMeeting", mid)).meeting.pending_units, 0);
+});
+
+/** Finished meetings with many waiting parts, in folders whose names contradict their age. */
+function backlog(meetings: string, folders: string[]) {
+  return folders.map((folder, index) => {
+    const store = new MeetingStore(join(meetings, folder), {title: folder, stt_mode: "server", auto_summary: false, glossary: []});
+    const sid = store.startImport();
+    for (let i = 0; i < 10; i++) store.appendImport(sid, Buffer.concat([speech(), speech(), speech(false), speech(false)]));
+    store.finishImport(sid);
+    store.setMeta("meeting", {...store.getMeta<object>("meeting"), created_at: `2026-01-0${index + 1}T00:00:00.000Z`});
+    const {id, pending_units: parts} = store.meeting;
+    store.close();
+    return {id, sid, parts};
+  });
+}
+
+test("stored speech is served oldest meeting first, but the open meeting goes ahead", async t => {
+  const served: string[] = [];
+  const url = await sttServer(t, start => { served.push(start.stream_id); return spoken(start); }, 100);
+  let old: {id: string; sid: string; parts: number}[] = [];
+  const {rpc} = await client(t, url, meetings => { old = backlog(meetings, ["zz-oldest", "aa-newer"]); });
+  await until(async () => served.length >= 2);
+  assert.ok(served.every(sid => sid === old[0]!.sid), "age decides, not the folder name");
+
+  // A file attached to a new meeting while the backlog is running.
+  const mid = (await rpc("createMeeting", create("attached now", "server"))).meeting.id;
+  await rpc("viewMeeting", mid);
+  const {stream_id} = await rpc("startImport", mid);
+  for (let i = 0; i < 4; i++) await rpc("importPcm", stream_id, Buffer.concat([speech(), speech(), speech(false), speech(false)]));
+  await rpc("finishImport", stream_id);
+  const before = served.length;
+  await until(async () => (await rpc("getMeeting", mid)).meeting.pending_units === 0);
+  const after = served.slice(before);
+  assert.ok(after.filter(sid => sid !== stream_id).length <= 2, `only the running request comes first: ${after.length}`);
+
+  // Leaving the page returns to the oldest one; opening another moves that one up.
+  await rpc("viewMeeting", null);
+  await until(async () => served.at(-1) === old[0]!.sid);
+  await rpc("viewMeeting", old[1]!.id);
+  await until(async () => served.at(-1) === old[1]!.sid);
+  assert.ok(served.filter(sid => sid === old[0]!.sid).length < old[0]!.parts, "the oldest was still waiting");
+  await until(async () => !Object.keys((await rpc("getState")).processing).length);
+  for (const {sid, parts} of old) assert.equal(served.filter(value => value === sid).length, parts, "every part exactly once");
+});
+
+test("one unreadable meeting does not hide the others, not even while it is recorded or attached", async t => {
+  const {rpc} = await client(t);
+  const broken = (await rpc("createMeeting", create("broken"))).meeting.id;
+  const fine = (await rpc("createMeeting", create("fine"))).meeting.id;
+  await rpc("getState");
+  const directory = await rpc("getMeetingDirectory", broken);
+  const rename = (from: string, to: string) => {
+    const db = new DatabaseSync(join(directory, "meeting.sqlite"));
+    try { db.exec(`PRAGMA busy_timeout=5000; ALTER TABLE ${from} RENAME TO ${to}`); } finally { db.close(); }
+  };
+  const whileBroken = async () => {
+    rename("work", "work_gone");
+    const state = await rpc("getState").finally(() => rename("work_gone", "work"));
+    assert.deepEqual(new Set(state.meetings.map((meeting: {id: string}) => meeting.id)), new Set([broken, fine]));
+    assert.match(state.meetings.find((meeting: {id: string}) => meeting.id === broken).error, /읽지 못했습니다/);
+    assert.equal(state.meetings.find((meeting: {id: string}) => meeting.id === fine).error, null);
+    return state;
+  };
+  await whileBroken();
+  const attached = await rpc("startImport", broken);
+  assert.equal((await whileBroken()).importing_meeting_id, broken);
+  await rpc("cancelImport", attached.stream_id);
+  const recorded = await rpc("startCapture", broken);
+  const state = await whileBroken();
+  assert.equal(state.active_meeting_id, broken);
+  assert.equal(state.active_stream_id, recorded.stream_id);
+  await rpc("stopCapture", recorded.stream_id);
+});

@@ -14,6 +14,7 @@ import type {
   ExportKind,
   Meeting,
   MeetingDetail,
+  MeetingProcessing,
   SttMode,
   SummaryItem,
   TranscriptSegment,
@@ -32,7 +33,14 @@ import { ComputeSettings } from "./ComputeSettings";
 import { SummaryConnectionSettings, SummarySettings } from "./SummarySettings";
 import { DEFAULT_SUMMARY_INTERVAL_SECONDS } from "../shared/summary-settings";
 import { WhisperSettings } from "./WhisperSettings";
-import { NoteCard, kindOrder, kinds, timeLabel } from "./NoteCard";
+import { NoteCard, kindOrder, kinds } from "./NoteCard";
+import { ProcessingStatus } from "./ProcessingStatus";
+import {
+  speechPercent,
+  timeLabel,
+  type AttachmentProgress,
+  type WaitingFor,
+} from "../shared/processing";
 import { MinutesHistoryPanel } from "./MinutesHistory";
 import { FlowDiagram } from "./FlowDiagram";
 
@@ -102,8 +110,11 @@ const fallbackSettings: ClientSettings = {
     recommended_model_id: "whisper-base-q5_1",
   },
 };
+const UNREADABLE_MEETING =
+  "회의 파일을 읽지 못했습니다. 저장 폴더의 디스크 연결을 확인하세요.";
 const emptyState: AppState = {
   meetings: [],
+  processing: {},
   settings: fallbackSettings,
   active_stream_id: null,
   active_meeting_id: null,
@@ -139,7 +150,10 @@ function clockLabel(value: string): string {
     hour12: false,
   }).format(new Date(value));
 }
-function meetingStatus(meeting: Meeting): { label: string; color: string } {
+function meetingStatus(
+  meeting: Meeting,
+  processing?: MeetingProcessing,
+): { label: string; color: string } {
   if (meeting.capture_state === "recording")
     return {
       label:
@@ -156,6 +170,13 @@ function meetingStatus(meeting: Meeting): { label: string; color: string } {
     return { label: "녹음 중단", color: "amber" };
   if (meeting.capture_state === "paused")
     return { label: "일시중지", color: "blue" };
+  if (processing?.speech)
+    return processing.speech.state === "waiting"
+      ? { label: "인식 대기", color: "muted" }
+      : {
+          label: `음성 인식 ${speechPercent(processing.speech)}%`,
+          color: "blue",
+        };
   if (meeting.transcription_state === "delayed")
     return { label: "지연 인식", color: "amber" };
   if (meeting.pending_units || meeting.summary_state === "processing")
@@ -498,6 +519,8 @@ export default function App() {
   const [app, setApp] = useState<AppState>(emptyState);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
+  /** The open meeting cannot be read; what is on screen may be out of date. */
+  const [detailLost, setDetailLost] = useState(false);
   const [view, setView] = useState<"meetings" | "settings">("meetings");
   const [meetingNavigationOpen, setMeetingNavigationOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -547,6 +570,7 @@ export default function App() {
     files: string[];
     progress: ImportProgress | null;
     cancelling: boolean;
+    startedAt: number;
   } | null>(null);
   const importController = useRef<AbortController | null>(null);
   const audioFileInput = useRef<HTMLInputElement>(null);
@@ -585,9 +609,11 @@ export default function App() {
     setApp(state);
     const id = selectedRef.current;
     if (id) {
-      const next = await window.meetive.getMeeting(id);
-      if (selectedRef.current === id && version === refreshVersion.current)
-        setDetail(next);
+      const next = await window.meetive.getMeeting(id).catch(() => null);
+      if (selectedRef.current === id && version === refreshVersion.current) {
+        if (next) setDetail(next);
+        setDetailLost(!next);
+      }
     }
     setLoading(false);
   }, []);
@@ -671,18 +697,21 @@ export default function App() {
     setSelectedId(id);
     setView("meetings");
     setDetail(null);
+    setDetailLost(false);
     setTranscriptSearch("");
     setSummaryFilter("all");
     setEditSegment(null);
     setExportOpen(false);
     followTranscript.current = true;
-    try {
-      const next = await window.meetive.getMeeting(id);
-      if (selectedRef.current === id) setDetail(next);
-    } catch (error) {
-      notify(errorText(error), true);
-    }
+    const next = await window.meetive.getMeeting(id).catch(() => null);
+    if (selectedRef.current !== id) return;
+    if (next) setDetail(next);
+    setDetailLost(!next);
   };
+  // Its stored speech is recognized before that of other meetings.
+  useEffect(() => {
+    void window.meetive?.viewMeeting(selectedId).catch(() => {});
+  }, [selectedId]);
   const goHome = () => {
     selectedRef.current = null;
     setSelectedId(null);
@@ -827,6 +856,7 @@ export default function App() {
       files: ordered.map((file) => file.name),
       progress: null,
       cancelling: false,
+      startedAt: Date.now(),
     });
     void (async () => {
       try {
@@ -848,9 +878,10 @@ export default function App() {
           notify("오디오 파일 첨부를 취소했습니다. 회의 기록은 바뀌지 않았습니다.");
         else notify(errorText(error), true);
       } finally {
+        // Recognition is known before the attachment step disappears from the screen.
+        await refresh().catch(() => {});
         importController.current = null;
         setImportState(null);
-        await refresh().catch(() => {});
       }
     })();
   };
@@ -1004,6 +1035,26 @@ export default function App() {
     (importState?.meetingId === meeting.id ||
       app.importing_meeting_id === meeting.id),
   );
+  const processing =
+    meeting && !isThisRecording ? app.processing[meeting.id] : undefined;
+  /** All audio went through recognition, yet not one utterance came back. */
+  const nothingHeard =
+    meeting?.transcription_state === "complete" &&
+    meeting.total_samples > 0 &&
+    !detail?.segments.length;
+  const attachment: AttachmentProgress | null =
+    importState && importState.meetingId === meeting?.id
+      ? {
+          phase: importState.cancelling
+            ? "cancelling"
+            : (importState.progress?.phase ?? "preparing"),
+          fraction: importState.progress?.fraction ?? 0,
+          fileIndex: importState.progress?.fileIndex ?? 1,
+          fileCount: importState.files.length,
+          fileName: importState.progress?.fileName ?? importState.files[0]!,
+          startedAt: importState.startedAt,
+        }
+      : null;
   const elapsed = meeting
     ? captureInfo.current?.meetingId === meeting.id
       ? captureInfo.current.baseSamples / 16 +
@@ -1052,6 +1103,22 @@ export default function App() {
     (app.settings.summary_provider === "vllm"
       ? !app.settings.vllm_url || !app.settings.vllm_model
       : !app.settings.server_url || !app.settings.has_api_key);
+
+  const { model_status: models, local_compute_status: device } = app.settings;
+  const waitingFor: WaitingFor = inferenceSetupNeeded
+    ? "setup"
+    : models.installing_model
+      ? "model"
+      : device.probing || device.diagnosing
+        ? "device"
+        : app.active_meeting_id && app.active_meeting_id !== meeting?.id
+          ? "recording"
+          : Object.entries(app.processing).some(
+                ([id, work]) =>
+                  id !== meeting?.id && work.speech?.state === "running",
+              )
+            ? "stored"
+            : null;
 
   const meetingView = view === "meetings" && Boolean(selectedId);
   const deleting = confirm === "delete" || confirm === "cancel-recording";
@@ -1332,7 +1399,10 @@ export default function App() {
               ) : filteredMeetings.length ? (
                 <div className="meeting-grid">
                   {filteredMeetings.map((entry) => {
-                    const status = meetingStatus(entry);
+                    const status = meetingStatus(
+                      entry,
+                      app.processing[entry.id],
+                    );
                     return (
                       <button
                         className="meeting-card"
@@ -1420,6 +1490,14 @@ export default function App() {
               <span>LOCAL BY DEFAULT</span>
             </div>
           </div>
+        ) : (!detail || !meeting) && detailLost ? (
+          <div className="loading-block" role="alert">
+            <Icon name="alert" size={18} />
+            {UNREADABLE_MEETING}
+            <button className="button secondary small" onClick={goHome}>
+              회의 목록으로
+            </button>
+          </div>
         ) : !detail || !meeting ? (
           <div className="loading-block">
             <span className="spinner" />
@@ -1438,8 +1516,10 @@ export default function App() {
               <div className="meeting-heading-title">
                 <div className="meeting-heading-meta">
                   <span>{dateLabel(meeting.created_at)}</span>
-                  <span className={`badge ${meetingStatus(meeting).color}`}>
-                    {meetingStatus(meeting).label}
+                  <span
+                    className={`badge ${meetingStatus(meeting, processing).color}`}
+                  >
+                    {meetingStatus(meeting, processing).label}
                   </span>
                 </div>
                 <h1>{meeting.title}</h1>
@@ -1545,17 +1625,9 @@ export default function App() {
                     }
                   >
                     {isThisImporting
-                      ? importState?.meetingId !== meeting.id
-                        ? "오디오 파일을 첨부하는 중이에요"
-                        : importState.cancelling
-                          ? "첨부를 취소하는 중…"
-                          : !importState.progress
-                            ? "오디오 파일을 준비하는 중…"
-                            : importState.progress.phase === "decoding"
-                              ? `${importState.progress.fileCount > 1 ? `${importState.progress.fileIndex}/${importState.progress.fileCount} ` : ""}파일 읽는 중 (${importState.progress.fileName})…`
-                              : importState.progress.phase === "finishing"
-                                ? "첨부를 마무리하는 중…"
-                                : `오디오 저장 중 ${Math.round(importState.progress.fraction * 100)}%${importState.progress.fileCount > 1 ? ` · ${importState.progress.fileIndex}/${importState.progress.fileCount} 파일` : ""}`
+                      ? attachment?.phase === "cancelling"
+                        ? "첨부를 취소하는 중…"
+                        : "오디오 파일을 첨부하는 중이에요"
                       : isThisRecording
                       ? meeting.transcription_state === "delayed"
                         ? "녹음 중 · 자막은 지연 인식 중"
@@ -1738,6 +1810,12 @@ export default function App() {
                 )}
               </div>
             </div>
+            <ProcessingStatus
+              attachment={attachment}
+              processing={processing}
+              waitingFor={waitingFor}
+              withMinutes={meeting.auto_summary || meeting.summary_requested}
+            />
             <div
               className="meeting-notices"
               role="region"
@@ -1805,6 +1883,15 @@ export default function App() {
                   </button>
                 </div>
               )}
+              {detailLost && !deleting && (
+                <div className="meeting-notice amber" role="alert">
+                  <Icon name="alert" size={16} />
+                  <span>
+                    {UNREADABLE_MEETING} 지금 보이는 내용은 마지막으로 읽은
+                    기록입니다.
+                  </span>
+                </div>
+              )}
               {((!online && !inferenceSetupNeeded) ||
                 meeting.error ||
                 detail.gaps.length > 0) && (
@@ -1841,7 +1928,8 @@ export default function App() {
                   )}
                 </div>
               )}
-              {meeting.transcription_state === "delayed" &&
+              {isThisRecording &&
+                meeting.transcription_state === "delayed" &&
                 !inferenceSetupNeeded && (
                   <div className="meeting-notice amber" role="status">
                     <Icon name="clock" size={16} />
@@ -1861,12 +1949,16 @@ export default function App() {
                     <span className="count-pill">{detail.segments.length}</span>
                   </div>
                   <span
-                    className={`panel-state ${meeting.transcription_state === "delayed" ? "amber-text" : ""}`}
+                    className={`panel-state ${!processing?.speech && meeting.transcription_state === "delayed" ? "amber-text" : ""}`}
                   >
                     <i
-                      className={`tiny-dot ${meeting.transcription_state === "processing" || meeting.transcription_state === "delayed" ? "processing-dot" : ""}`}
+                      className={`tiny-dot ${processing?.speech ? (processing.speech.state === "waiting" ? "" : "processing-dot") : meeting.transcription_state === "processing" || meeting.transcription_state === "delayed" ? "processing-dot" : ""}`}
                     />
-                    {meeting.transcription_state === "delayed"
+                    {processing?.speech
+                      ? processing.speech.state === "waiting"
+                        ? "인식 대기 중"
+                        : `자막 생성 중 · ${speechPercent(processing.speech)}%`
+                      : meeting.transcription_state === "delayed"
                       ? `지연 인식 · ${meeting.pending_units}개 구간`
                       : meeting.transcription_state === "processing"
                         ? "자막 생성 중"
@@ -1918,7 +2010,11 @@ export default function App() {
                           ? "녹음은 보관하고, 자막은 준비 후에"
                           : isThisRecording
                             ? "이야기를 듣고 있어요"
-                            : "대화가 여기에 기록돼요"}
+                            : processing?.speech || isThisImporting
+                              ? "음성을 글로 옮길게요"
+                              : nothingHeard
+                                ? "인식된 발언이 없어요"
+                                : "대화가 여기에 기록돼요"}
                       </h3>
                       <p>
                         {inferenceSetupNeeded
@@ -1928,7 +2024,11 @@ export default function App() {
                               !app.settings.whisper_preview
                               ? "미리보기 꺼짐 · 발언 구간이 끝나면 전사됩니다."
                               : "인식된 발언이 순서대로 표시됩니다."
-                            : "녹음을 시작하면 실시간 자막을 확인할 수 있어요."}
+                            : processing?.speech || isThisImporting
+                              ? "녹음의 앞부분부터 인식한 발언이 차례로 표시됩니다."
+                              : nothingHeard
+                                ? "음성 인식은 끝났지만 말소리를 찾지 못했어요. 보관 폴더의 녹음 파일을 들어 보고, 소리가 작거나 없으면 마이크를 확인해 주세요."
+                                : "녹음을 시작하면 실시간 자막을 확인할 수 있어요."}
                       </p>
                       <div className="subtle-wave">
                         {[10, 19, 31, 22, 39, 27, 17, 33, 22, 12, 26, 17].map(

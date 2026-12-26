@@ -1,0 +1,102 @@
+.processing-status {
+  flex-shrink: 0;
+  margin-bottom: 10px;
+  padding: 9px 13px 11px;
+  border: 1px solid #d5e3f5;
+  border-radius: 7px;
+  background: #f3f8fe;
+  color: #5c7597;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.processing-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-bottom: 8px;
+}
+.processing-line > strong {
+  color: #34598c;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.processing-detail {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.processing-steps {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+  white-space: nowrap;
+  color: #8295ae;
+}
+.processing-steps li {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.processing-steps i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+}
+.processing-steps .done {
+  color: #4d8a70;
+}
+.processing-steps .current {
+  color: #34598c;
+  font-weight: 650;
+}
+.processing-steps .current i {
+  background: currentColor;
+}
+.processing-bar {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: #dfe9f6;
+}
+.processing-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 5px;
+  background: #5f8fd6;
+  transition: width 0.4s ease;
+}
+.processing-bar.indeterminate > i {
+  width: 30%;
+  animation: processing-slide 1.4s ease-in-out infinite;
+}
+.processing-status.is-waiting {
+  border-color: #e2e7ee;
+  background: #f8f9fb;
+}
+.processing-status.is-waiting .processing-bar > i {
+  background: #aebdd1;
+}
+@keyframes processing-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+/* Without animation a partial bar would read as a value. */
+@media (prefers-reduced-motion: reduce) {
+  .processing-bar.indeterminate > i {
+    width: 100%;
+    opacity: 0.4;
+  }
+}

@@ -223,7 +223,9 @@ test("auth errors wait for a settings correction and busy responses honor Retry-
   await waitFor(() => f.work().state === "failed", "Auth error must require settings correction");
   await f.tick(60_000);
   assert.equal(f.chats().length, 1);
+  assert.equal((await f.rpc("getState")).processing[f.mid], undefined, "failed minutes are not in progress");
   await f.rpc("updateSettings", { vllmApiKey: "fixed-key" });
+  assert.ok((await f.rpc("getState")).processing[f.mid]?.minutes, "corrected settings bring the minutes back");
   await f.tick(60_000);
   const second = await f.chat(1);
   assert.equal(second.auth, "Bearer fixed-key");
@@ -257,6 +259,47 @@ test("corrected settings apply after an old in-flight request fails, and meeting
   assert.equal(state.meetings.some((meeting: { id: string }) => meeting.id === f.mid), false);
   assert.equal(f.work().processed_seq, 0);
   await waitFor(() => retry.response.destroyed, "Canceled request did not close");
+});
+
+test("requested minutes precede automatic ones, and the open meeting precedes the others", async (t) => {
+  const f = await fixture(t);
+  const initial = await f.rpc("getState");
+  assert.equal(initial.processing[f.mid]?.minutes?.state, "waiting", "minutes left from an earlier session are shown");
+  const other = initial.meetings.find((meeting: { id: string }) => meeting.id !== f.mid).id;
+  const otherWork = () => f.failedDb.prepare("SELECT * FROM work WHERE id=1").get()!;
+  const edit = async (mid: string, text: string) => {
+    const [segment] = (await f.rpc("getMeeting", mid)).segments;
+    await f.rpc("editSegment", mid, segment.id, segment.revision, text);
+  };
+  const answer = async (index: number, work: () => Record<string, unknown>) => {
+    const { body, response } = await f.chat(index);
+    f.reply(response, { model: body.model, choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ changes: [] }) } }] });
+    await waitFor(() => work().state !== "running", "Summary result did not settle");
+    await f.rpc("getState");
+    return JSON.stringify(body);
+  };
+  // The open meeting gets new speech while its slow automatic update is running.
+  await f.rpc("viewMeeting", f.mid);
+  await f.tick(0);
+  await f.chat(0);
+  await edit(f.mid, "열린 회의 발언");
+  await edit(other, "요청한 회의 발언");
+  await f.rpc("requestSummary", other, false);
+  await answer(0, f.work);
+  await f.tick(60_000);
+  assert.match(await answer(1, otherWork), /요청한 회의 발언/);
+  await f.tick(61_000);
+  assert.match(await answer(2, f.work), /열린 회의 발언/);
+
+  // Two requests: the open meeting is served first, although it is the newer one.
+  await f.rpc("viewMeeting", other);
+  await edit(f.mid, "다른 회의 수정");
+  await edit(other, "열린 회의 수정");
+  for (const mid of [f.mid, other]) await f.rpc("requestSummary", mid, false);
+  await f.tick(120_000);
+  assert.match(await answer(3, otherWork), /열린 회의 수정/);
+  await f.tick(121_000);
+  assert.match(await answer(4, f.work), /다른 회의 수정/);
 });
 
 test("an unsupported tokenizer stops for configuration repair without shrinking summary input", async (t) => {

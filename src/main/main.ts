@@ -140,6 +140,7 @@ function allowedSender(event: Electron.IpcMainInvokeEvent) {
 const exposed = new Set([
   "getState",
   "getMeeting",
+  "viewMeeting",
   "createMeeting",
   "startCapture",
   "appendPcm",

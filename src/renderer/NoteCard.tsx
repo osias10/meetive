@@ -8,6 +8,7 @@ import {
   type ItemDiffField,
 } from "../shared/minutes-history";
 import { ITEM_KIND_LABELS, itemStateLabel } from "../shared/minutes-labels";
+import { timeLabel } from "../shared/processing";
 import { Icon, type IconName } from "./icons";
 
 const kindIcons: Record<ItemKind, IconName> = {
@@ -33,12 +34,6 @@ export const kindOrder: ItemKind[] = [
   "question",
   "hold",
 ];
-export function timeLabel(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  const hours = Math.floor(seconds / 3600);
-  return `${hours ? `${hours}:` : ""}${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
-}
-
 export type NoteDiff =
   | { status: "added" | "removed" }
   | { status: "changed"; before: SummaryItem; fields: ItemDiffField[] };

@@ -5,6 +5,7 @@ const invoke = (method: string, ...args: unknown[]) =>
 const bridge: MeetingDesktopBridge = {
   getState: () => invoke("getState"),
   getMeeting: (id) => invoke("getMeeting", id),
+  viewMeeting: (id) => invoke("viewMeeting", id),
   createMeeting: (input) => invoke("createMeeting", input),
   startCapture: (id) => invoke("startCapture", id),
   appendPcm: (id, pcm) => invoke("appendPcm", id, pcm),

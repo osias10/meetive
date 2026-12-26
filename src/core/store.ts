@@ -31,6 +31,7 @@ import type {
   CreateMeetingInput,
   Meeting,
   MeetingDetail,
+  MeetingProcessing,
   TranscriptSegment,
   SummaryItem,
   SummaryRequest,
@@ -293,6 +294,33 @@ export class MeetingStore {
   }
   get work() {
     return this.one("SELECT * FROM work WHERE id=1")!;
+  }
+  /** Samples of all planned speech, and those whose recognition is not over yet. */
+  get speechBacklog(): { total: number; remaining: number } {
+    const row = this.one(
+      "SELECT coalesce(sum(u.end_sample-u.start_sample),0) total,coalesce(sum(CASE WHEN u.state IN ('pending','retry','running') THEN u.end_sample-u.start_sample END),0) remaining FROM units u JOIN streams s ON s.id=u.stream_id WHERE s.state!='importing'",
+    )!;
+    return { total: Number(row.total), remaining: Number(row.remaining) };
+  }
+  /** Transcript changes the minutes still have to cover; null when none are due. */
+  get minutesBacklog(): Pick<
+    NonNullable<MeetingProcessing["minutes"]>,
+    "fraction" | "state"
+  > | null {
+    const w = this.work;
+    if (w.state === "failed") return null;
+    const due =
+      (w.manual_requested || this.getMeta<any>("meeting").auto_summary) &&
+      w.desired_seq > w.processed_seq;
+    if (!w.final_requested && !due) return null;
+    const [done, total] = w.final_requested
+      ? [w.final_cursor, w.final_max]
+      : [w.processed_seq, w.desired_seq];
+    return {
+      fraction: total ? Math.min(1, done / total) : 0,
+      state:
+        w.state === "running" ? "running" : w.error ? "retrying" : "waiting",
+    };
   }
   detail(): MeetingDetail {
     const segments = this.rows(
