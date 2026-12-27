@@ -302,6 +302,34 @@ test("requested minutes precede automatic ones, and the open meeting precedes th
   assert.match(await answer(4, f.work), /다른 회의 수정/);
 });
 
+test("minutes cut off at the output limit say when they stop, and a retry starts over", async (t) => {
+  const f = await fixture(t);
+  const cutOff = async (index: number) => {
+    const { body, response } = await f.chat(index);
+    f.reply(response, { model: body.model, choices: [{ finish_reason: "length", message: { role: "assistant", content: '{"changes":[' } }] });
+    await waitFor(() => f.work().state !== "running", "Cut off result did not settle");
+    return (await f.rpc("getMeeting", f.mid)).meeting;
+  };
+  await f.tick(0);
+  let meeting = await cutOff(0);
+  assert.equal(meeting.summary_state, "stale");
+  assert.match(meeting.error, /다시 처리합니다/);
+  await f.tick(60_000);
+  meeting = await cutOff(1);
+  assert.equal(meeting.summary_state, "error");
+  assert.match(meeting.error, /출력 한도를 넘어 회의록 정리를 멈췄습니다/);
+  assert.match(meeting.error, /vLLM 직접 연결은 한도가 고정/, "no server setting would help here");
+  assert.doesNotMatch(meeting.error, /다시 처리합니다/);
+  assert.equal((await f.rpc("getState")).processing[f.mid], undefined);
+  await f.tick(120_000);
+  assert.equal(f.chats().length, 2, "stopped work waits for the user");
+  await f.rpc("retryMeeting", f.mid);
+  assert.equal(f.work().batch_limit, 60);
+  await f.tick(121_000);
+  await f.answer(2);
+  assert.equal((await f.rpc("getMeeting", f.mid)).meeting.error, null);
+});
+
 test("an unsupported tokenizer stops for configuration repair without shrinking summary input", async (t) => {
   const f = await fixture(t, { holdTokens: true });
   await f.tick(0);

@@ -1,3 +1,18 @@
+/**
+ * For a request that was too large: what to say when it cannot be made smaller.
+ * Null for other errors. With a direct vLLM connection this app sets the limits.
+ */
+export function summaryStoppedText(error: unknown, direct: boolean): string | null {
+  const code = error instanceof Error ? error.message : "";
+  const output = code === "SUMMARY_TRUNCATED";
+  if (!output && !/^(?:INPUT_TOO_LARGE|TOKEN_LIMIT_EXCEEDED|CONTEXT_LENGTH_EXCEEDED)$/.test(code))
+    return null;
+  return `발언을 하나씩 나누어도 요약 ${output ? "결과가 출력" : "내용이 입력"} 한도를 넘어 회의록 정리를 멈췄습니다. ` +
+    (direct
+      ? "vLLM 직접 연결은 한도가 고정되어 있습니다. 한도를 조절하려면 Meetive 서버로 연결하세요."
+      : `Meetive 서버의 최대 ${output ? "출력" : "입력"} 토큰을 늘린 뒤 다시 시도하세요.`);
+}
+
 /** Only controlled error codes cross into UI; upstream bodies can contain meeting text. */
 export function summaryConnectionError(error: unknown): string {
   const code = error instanceof Error ? error.message : "";

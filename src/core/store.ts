@@ -107,6 +107,15 @@ function preserveUnverifiedTail(file: string, samples: number) {
 /** Nothing but speech whose audio file is missing, truncated or locked was waiting. */
 export class UnreadableAudioError extends Error {}
 const UNREADABLE = "녹음 파일을 읽지 못해";
+/** Most utterances one summary request covers; the work table starts with it. */
+const SUMMARY_BATCH = 60;
+/** Full batches between two attempts at a size that keeps failing. */
+const MAX_BATCH_PATIENCE = 16;
+/**
+ * How the batch grows after it had to shrink. `from` is the size that fit before a
+ * growth that has not proved itself, `full` the full batches since the last change.
+ */
+const newBatchGrowth = () => ({ from: null as number | null, full: 0, patience: 1 });
 const CLAIMABLE =
   "FROM units u JOIN streams s ON s.id=u.stream_id WHERE u.state IN ('pending','retry') AND u.available_at<=? AND s.state!='importing' AND (s.state!='open' OR s.total_samples>=u.end_sample+16000)";
 const clock = (ms: number) => {
@@ -125,6 +134,7 @@ export class MeetingStore {
     { fd: number; chunkId: string; path: string; start: number; count: number }
   >();
   private planners = new Map<string, UnitPlanner>();
+  private batchGrowth = newBatchGrowth();
   constructor(directory: string, create?: CreateMeetingInput) {
     this.directory = resolve(directory);
     mkdirSync(this.directory, { recursive: true });
@@ -1054,14 +1064,19 @@ export class MeetingStore {
   }
   retry() {
     this.retryTranscription();
+    // The limits of the server may have been raised, so start with a full batch again.
+    this.batchGrowth = newBatchGrowth();
     this.run(
-      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL WHERE state!='running'",
+      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL,batch_limit=? WHERE state!='running'",
+      SUMMARY_BATCH,
     );
   }
   retrySummary(): boolean {
     // Connection changes affect failed summaries only, never STT or completed cursors.
+    this.batchGrowth = newBatchGrowth();
     const result = this.run(
-      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL WHERE state!='running' AND (state='failed' OR error IS NOT NULL OR attempts>0)",
+      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL,batch_limit=? WHERE state!='running' AND (state='failed' OR error IS NOT NULL OR attempts>0)",
+      SUMMARY_BATCH,
     );
     return Number(result.changes) > 0;
   }
@@ -1273,6 +1288,8 @@ export class MeetingStore {
     fullRevision: number;
     final: boolean;
     last: boolean;
+    /** Utterances summarized for the first time, without their context. */
+    size: number;
   } | null {
     let w = this.work;
     const m = this.meeting;
@@ -1397,6 +1414,7 @@ export class MeetingStore {
       fullRevision: m.transcript_revision,
       final,
       last: through >= (final ? w.final_max : w.desired_seq),
+      size: changes.length,
     };
   }
   acceptSummary(
@@ -1541,6 +1559,7 @@ export class MeetingStore {
         minutes_state: completedFinal ? "review_ready" : "draft",
         error: null,
       });
+      this.growBatch(task.size, w.batch_limit);
       if (task.final)
         this.run(
           "UPDATE work SET state='idle',attempts=0,error=NULL,final_cursor=?,final_requested=?,processed_seq=CASE WHEN ? THEN desired_seq ELSE processed_seq END WHERE id=1",
@@ -1557,28 +1576,57 @@ export class MeetingStore {
       return true;
     });
   }
+  /** Only a full batch shows that this size fits, so only that allows a larger one. */
+  private growBatch(size: number, limit: number) {
+    if (size < limit || limit >= SUMMARY_BATCH) return;
+    const growth = this.batchGrowth;
+    if (growth.from !== null) growth.patience = 1;
+    growth.from = null;
+    if (++growth.full < growth.patience) return;
+    growth.full = 0;
+    growth.from = limit;
+    this.run(
+      "UPDATE work SET batch_limit=? WHERE id=1",
+      Math.min(SUMMARY_BATCH, limit + Math.max(1, Math.floor(limit / 2))),
+    );
+  }
+  /** The next smaller batch after `sent` utterances were too many. */
+  private shrinkBatch(sent: number): number {
+    const growth = this.batchGrowth;
+    const { from } = growth;
+    growth.from = null;
+    growth.full = 0;
+    // Half of what was sent: half of an unused limit would repeat the same request.
+    if (from === null || sent <= from) return Math.max(1, Math.floor(sent / 2));
+    // Only the growth failed. Return to the size that fits and wait longer each time.
+    growth.patience = Math.min(MAX_BATCH_PATIENCE, growth.patience * 2);
+    return from;
+  }
+  /** `stopped` marks a request that was too large, and is the message once it cannot shrink. */
   failSummary(
     task: NonNullable<ReturnType<MeetingStore["prepareSummary"]>>,
     message: string,
-    split = false,
+    stopped: string | null = null,
   ) {
     const w = this.work;
     if (w.generation !== task.generation || w.state !== "running") return;
-    const limit = split
-      ? Math.max(1, Math.floor(w.batch_limit / 2))
-      : w.batch_limit;
-    const reduced = split && limit < w.batch_limit;
+    const limit =
+      stopped === null
+        ? w.batch_limit
+        : this.shrinkBatch(Math.min(w.batch_limit, task.size));
+    const reduced = limit < w.batch_limit;
     const attempts = reduced ? 0 : w.attempts + 1;
     // A smaller input is a different attempt, not a repeat of the same transient failure.
     // At one source segment the required evidence cannot be discarded merely to fit.
-    const failed = (split && !reduced) || attempts >= 3;
+    const exhausted = stopped !== null && !reduced;
+    const failed = exhausted || attempts >= 3;
     this.run(
       "UPDATE work SET state=?,attempts=?,available_at=?,batch_limit=?,error=? WHERE id=1",
       failed ? "failed" : "idle",
       attempts,
       reduced ? 0 : Date.now() + [2000, 5000, 15000][Math.min(attempts - 1, 2)],
       limit,
-      message,
+      exhausted ? stopped : message,
     );
   }
   approve(expected: number, acknowledgeGaps = false) {

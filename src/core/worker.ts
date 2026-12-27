@@ -18,7 +18,7 @@ import { ProcessingTracker } from "./progress.ts";
 import { exportBundle, importBundle } from "./bundle.ts";
 import { RemoteTranscriber, SummaryClient } from "../inference/provider.ts";
 import { LiveCaptions } from "../inference/live.ts";
-import { VllmSummaryClient } from "../inference/vllm.ts";
+import { SummaryInferenceError, VllmSummaryClient } from "../inference/vllm.ts";
 import { WhisperApiTranscriber } from "../inference/whisper-api.ts";
 import {
   isWhisperErrorCode,
@@ -35,7 +35,7 @@ import {
   isSummaryIntervalSeconds,
   normalizeSummaryInterval,
 } from "../shared/summary-settings.ts";
-import { summaryConnectionError } from "../shared/summary-errors.ts";
+import { summaryConnectionError, summaryStoppedText } from "../shared/summary-errors.ts";
 import { sttErrorText } from "../shared/stt-errors.ts";
 import {
   renderMinutesHtml,
@@ -637,13 +637,10 @@ async function tickSummary() {
         if (!stopping && !detaching.has(s)) s.acceptSummary(task, result);
       } catch (e) {
         if (!stopping && !detaching.has(s)) {
-          const message = readableError(e);
           s.failSummary(
             task,
-            message,
-            /^(?:INPUT_TOO_LARGE|SUMMARY_TRUNCATED|TOKEN_LIMIT_EXCEEDED|CONTEXT_LENGTH_EXCEEDED)$/.test(
-              e instanceof Error ? e.message : message,
-            ),
+            readableError(e),
+            summaryStoppedText(e, e instanceof SummaryInferenceError),
           );
           if (transient(e)) {
             const suppliedDelay =

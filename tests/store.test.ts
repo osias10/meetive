@@ -440,24 +440,102 @@ test("corrected source sends historical item evidence separately and only commit
   assert.equal(store.items()[0].evidence[0].revision, 2);
 });
 
-test("token overflow shrinks input to one unit without exhausting transient retry budget or advancing coverage", () => {
+/** A meeting whose recognized speech consists of `count` utterances. */
+function utterances(store: MeetingStore, count: number) {
+  capture(store, 10);
+  const task = store.claimUnit()!;
+  const length = Math.floor(160_000 / count);
+  assert.equal(store.acceptStt(task.request, {
+    type: "result", job_id: task.request.job_id, attempt_generation: task.request.attempt_generation,
+    segments: Array.from({ length: count }, (_, i) => ({
+      start_sample: i * length, end_sample: (i + 1) * length, text: `발언 ${i}`, timing_precision_ms: 20,
+    })),
+    model_info: { engine: "test", model: "test", revision: "test" },
+  }), true);
+}
+const nothingNew: SummaryResult = { changes: [], model_info: { engine: "test", model: "test", revision: "test" } };
+
+test("a request that is too large shrinks to half of what was sent, down to one utterance, without using retries", () => {
   const { store } = setup();
-  capture(store);
-  recognize(store);
+  utterances(store, 25);
   store.requestSummary(false);
-  for (const expected of [30, 15, 7, 3, 1]) {
+  for (const [size, limit] of [[25, 12], [12, 6], [6, 3], [3, 1]]) {
     const task = store.prepareSummary()!;
-    assert.ok(task);
-    store.failSummary(task, "INPUT_TOO_LARGE", true);
+    assert.equal(task.size, size, "no request repeats the previous one");
+    store.failSummary(task, "나누는 중", "멈춤");
     assert.equal(store.work.state, "idle");
-    assert.equal(store.work.batch_limit, expected);
+    assert.equal(store.work.batch_limit, limit);
     assert.equal(store.work.attempts, 0);
     assert.equal(store.work.processed_seq, 0);
+    assert.equal(store.meeting.error, "나누는 중");
   }
   const task = store.prepareSummary()!;
-  store.failSummary(task, "INPUT_TOO_LARGE", true);
+  assert.equal(task.size, 1);
+  store.failSummary(task, "나누는 중", "멈춤");
   assert.equal(store.work.state, "failed");
   assert.equal(store.work.processed_seq, 0);
+  assert.equal(store.meeting.error, "멈춤", "stopped work must not promise another attempt");
+  assert.equal(store.prepareSummary(), null);
+
+  store.retry();
+  assert.equal(store.prepareSummary()!.size, 25, "a retry starts with a full batch again");
+});
+
+test("the batch grows again after full batches fit, up to the normal size", () => {
+  const { store } = setup();
+  utterances(store, 200);
+  store.requestSummary(true);
+  store.db.exec("UPDATE work SET batch_limit=1");
+  const sizes: number[] = [];
+  for (let task; (task = store.prepareSummary()); ) {
+    sizes.push(task.size);
+    assert.equal(store.acceptSummary(task, nothingNew), true);
+  }
+  assert.deepEqual(sizes, [1, 2, 3, 4, 6, 9, 13, 19, 28, 42, 60, 13]);
+  assert.equal(store.meeting.minutes_state, "review_ready");
+  assert.equal(store.work.batch_limit, 60, "never above the normal size");
+});
+
+test("a size that keeps failing is tried less and less often, and forgotten once a larger one fits", () => {
+  /** Requests and too large ones for `count` utterances when `fits` decides per batch. */
+  const run = (count: number, fits: (task: { size: number }, done: number) => boolean) => {
+    const { store } = setup();
+    utterances(store, count);
+    store.requestSummary(true);
+    const sizes: number[] = [];
+    let failed = 0;
+    for (let task; (task = store.prepareSummary()); ) {
+      if (fits(task, store.work.final_cursor)) {
+        sizes.push(task.size);
+        store.acceptSummary(task, nothingNew);
+      } else {
+        failed++;
+        store.failSummary(task, "나누는 중", "멈춤");
+      }
+    }
+    assert.equal(sizes.reduce((sum, size) => sum + size, 0), count, "every utterance exactly once");
+    assert.equal(store.meeting.minutes_state, "review_ready");
+    return { sizes, failed };
+  };
+  for (const capacity of [1, 3, 7, 20]) {
+    const { sizes, failed } = run(400, ({ size }) => size <= capacity);
+    const needed = Math.ceil(400 / capacity);
+    assert.ok(sizes.length <= needed * 1.35 + 4, `capacity ${capacity}: ${sizes.length} of ${needed}`);
+    assert.ok(failed <= 10 + sizes.length / 16, `capacity ${capacity}: ${failed} too large`);
+  }
+  // One dense passage must not slow down the rest of a long meeting.
+  const { sizes } = run(400, ({ size }, done) => size <= (done < 60 ? 2 : 60));
+  assert.equal(Math.max(...sizes), 60);
+  assert.ok(sizes.length < 60, `${sizes.length} requests`);
+});
+
+test("a batch that was not full says nothing about a larger one", () => {
+  const { store } = setup();
+  utterances(store, 5);
+  store.requestSummary(false);
+  store.db.exec("UPDATE work SET batch_limit=6");
+  assert.equal(store.acceptSummary(store.prepareSummary()!, nothingNew), true);
+  assert.equal(store.work.batch_limit, 6);
 });
 
 test("a crossing model utterance remains archived after ownership trimming and user edits", () => {
