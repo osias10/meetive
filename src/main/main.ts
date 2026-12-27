@@ -155,6 +155,7 @@ const exposed = new Set([
   "editItem",
   "requestSummary",
   "approveMeeting",
+  "cancelProcessing",
   "retryMeeting",
   "getAudioClip",
   "downloadModel",

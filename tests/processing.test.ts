@@ -252,3 +252,31 @@ test("the view names the step, the position and the seconds", () => {
   assert.equal(processingView({...base, processing: {speech: null, minutes: {fraction: 0.5, state: "retrying", started_at: 0}}})!.title,
     "회의록 정리 다시 시도 중 · 50%");
 });
+
+test("cancelled work is not shown, and continued work starts a new measurement", t => {
+  const store = fixture(t)();
+  let now = 1_000;
+  const tracker = new ProcessingTracker(() => now);
+  store.finishImport(attach(store, 4));
+  const task = store.claimUnit()!;
+  tracker.claimed(store);
+  now = 11_000;
+  accept(store, task);
+  tracker.finished(store, samplesOf(task), true);
+  store.claimUnit();
+  tracker.claimed(store);
+  store.cancelProcessing();
+  tracker.cancelled(store);
+  assert.equal(tracker.of(store, true), null);
+  tracker.minutesResumed(store);
+  assert.equal(tracker.of(store, true), null, "a restart does not show it either");
+  now = 500_000;
+  store.resumeProcessing();
+  tracker.minutesRequested(store);
+  const waiting = tracker.of(store, true)!.speech!;
+  assert.equal(waiting.done_samples, samplesOf(task));
+  assert.deepEqual([waiting.state, waiting.started_at, waiting.remaining_ms], ["waiting", null, null]);
+  store.claimUnit();
+  tracker.claimed(store);
+  assert.equal(tracker.of(store, true)!.speech!.started_at, 500_000);
+});

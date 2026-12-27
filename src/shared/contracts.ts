@@ -122,6 +122,10 @@ export interface Meeting {
   summary_revision: number;
   total_samples: number;
   pending_units: number;
+  /** The user stopped the recognition of stored speech, and has not continued it yet. */
+  speech_cancelled: boolean;
+  /** The same for minutes that would otherwise be written. */
+  minutes_cancelled: boolean;
   error: string | null;
 }
 export interface TranscriptSegment extends SttSegment {
@@ -363,6 +367,12 @@ export interface MeetingDesktopBridge {
     expected_summary_revision: number,
     acknowledge_gaps?: boolean,
   ): Promise<void>;
+  /**
+   * Stops recognition and minutes of stored audio, keeping the recording and the text so
+   * far. False when the work was already over.
+   */
+  cancelProcessing(meeting_id: string): Promise<boolean>;
+  /** Tries failed work again and continues cancelled work. */
   retryMeeting(meeting_id: string): Promise<void>;
   getAudioClip(meeting_id: string, segment_id: string): Promise<Uint8Array>;
   saveSettings(input: {

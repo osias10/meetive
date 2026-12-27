@@ -88,6 +88,13 @@ export class ProcessingTracker {
     this.minutes.delete(store);
   }
 
+  /** The user stopped the work of this meeting. */
+  cancelled(store: MeetingStore) {
+    this.runs.delete(store);
+    this.minutes.delete(store);
+    if (this.current === store) this.current = null;
+  }
+
   /** The user asked for minutes, so their progress is shown from here. */
   minutesRequested(store: MeetingStore) {
     this.minutes.set(store, this.now());

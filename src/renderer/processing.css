@@ -61,6 +61,24 @@
 .processing-steps .current i {
   background: currentColor;
 }
+.processing-cancel {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid #cbd9ec;
+  border-radius: 6px;
+  background: #fff;
+  color: #9c4f5a;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.processing-cancel:hover:not(:disabled) {
+  border-color: #dcb9be;
+  background: #fdf6f7;
+}
 .processing-bar {
   height: 5px;
   overflow: hidden;

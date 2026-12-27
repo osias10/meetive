@@ -109,6 +109,11 @@ export class UnreadableAudioError extends Error {}
 const UNREADABLE = "녹음 파일을 읽지 못해";
 /** Most utterances one summary request covers; the work table starts with it. */
 const SUMMARY_BATCH = 60;
+/**
+ * `available_at` of work the user cancelled: never due by itself, only when the user
+ * continues. Older versions of the app read it the same way, so no new state is needed.
+ */
+const HELD = Number.MAX_SAFE_INTEGER;
 /** Full batches between two attempts at a size that keeps failing. */
 const MAX_BATCH_PATIENCE = 16;
 /**
@@ -255,11 +260,18 @@ export class MeetingStore {
     const running = Number(
       this.one("SELECT count(*) n FROM units WHERE state='running'")!.n,
     );
+    const held = Number(
+      this.one(
+        "SELECT count(*) n FROM units WHERE state!='failed' AND available_at=?",
+        HELD,
+      )!.n,
+    );
     const total = Number(
       this.one("SELECT coalesce(sum(total_samples),0) n FROM streams")!.n,
     );
     const backlog = this.one(
-      "SELECT coalesce(sum(u.end_sample-u.start_sample),0) samples,coalesce(max(s.total_samples-u.end_sample),0) lag FROM units u JOIN streams s ON s.id=u.stream_id WHERE u.state IN ('pending','retry','running') AND s.state!='importing' AND (s.state!='open' OR s.total_samples>=u.end_sample+16000)",
+      "SELECT coalesce(sum(u.end_sample-u.start_sample),0) samples,coalesce(max(s.total_samples-u.end_sample),0) lag FROM units u JOIN streams s ON s.id=u.stream_id WHERE u.state IN ('pending','retry','running') AND u.available_at<? AND s.state!='importing' AND (s.state!='open' OR s.total_samples>=u.end_sample+16000)",
+      HELD,
     )!;
     const delayed =
       Number(backlog.samples) > 20 * SAMPLE_RATE ||
@@ -275,13 +287,17 @@ export class MeetingStore {
           ? "delayed"
           : running
             ? "processing"
-            : pending
+            : pending > held
               ? "waiting"
               : m.capture_state === "recording"
                 ? "processing"
-                : m.capture_state === "ready"
-                  ? "ready"
-                  : "complete",
+                : held
+                  ? "waiting"
+                  : m.capture_state === "ready"
+                    ? "ready"
+                    : "complete",
+      speech_cancelled: held > 0,
+      minutes_cancelled: work.available_at === HELD && this.minutesDue,
       summary_state:
         work.state === "running"
           ? "processing"
@@ -305,10 +321,20 @@ export class MeetingStore {
   get work() {
     return this.one("SELECT * FROM work WHERE id=1")!;
   }
+  /** Whether minutes are to be written, now or once their turn comes. */
+  private get minutesDue(): boolean {
+    const w = this.work;
+    return (
+      !!w.final_requested ||
+      (w.desired_seq > w.processed_seq &&
+        !!(w.manual_requested || this.getMeta<any>("meeting").auto_summary))
+    );
+  }
   /** Samples of all planned speech, and those whose recognition is not over yet. */
   get speechBacklog(): { total: number; remaining: number } {
     const row = this.one(
-      "SELECT coalesce(sum(u.end_sample-u.start_sample),0) total,coalesce(sum(CASE WHEN u.state IN ('pending','retry','running') THEN u.end_sample-u.start_sample END),0) remaining FROM units u JOIN streams s ON s.id=u.stream_id WHERE s.state!='importing'",
+      "SELECT coalesce(sum(u.end_sample-u.start_sample),0) total,coalesce(sum(CASE WHEN u.state IN ('pending','retry','running') THEN u.end_sample-u.start_sample END),0) remaining FROM units u JOIN streams s ON s.id=u.stream_id WHERE s.state!='importing' AND u.available_at<?",
+      HELD,
     )!;
     return { total: Number(row.total), remaining: Number(row.remaining) };
   }
@@ -318,11 +344,8 @@ export class MeetingStore {
     "fraction" | "state"
   > | null {
     const w = this.work;
-    if (w.state === "failed") return null;
-    const due =
-      (w.manual_requested || this.getMeta<any>("meeting").auto_summary) &&
-      w.desired_seq > w.processed_seq;
-    if (!w.final_requested && !due) return null;
+    if (w.state === "failed" || w.available_at === HELD || !this.minutesDue)
+      return null;
     const [done, total] = w.final_requested
       ? [w.final_cursor, w.final_max]
       : [w.processed_seq, w.desired_seq];
@@ -426,12 +449,20 @@ export class MeetingStore {
         error: null,
         minutes_state: "draft",
       });
-      this.run(
-        "UPDATE work SET final_requested=0,final_revision=NULL,final_cursor=0 WHERE id=1",
-      );
+      this.followNewAudio();
     });
     this.planners.set(sid, new UnitPlanner());
     return sid;
+  }
+  /** New audio outdates a final request, and cancelled minutes do not hold back its own. */
+  private followNewAudio() {
+    this.run(
+      "UPDATE work SET manual_requested=0,available_at=0 WHERE available_at=?",
+      HELD,
+    );
+    this.run(
+      "UPDATE work SET final_requested=0,final_revision=NULL,final_cursor=0 WHERE id=1",
+    );
   }
   private writer(sid: string, start: number) {
     let writer = this.writers.get(sid);
@@ -687,9 +718,7 @@ export class MeetingStore {
         error: null,
         minutes_state: "draft",
       });
-      this.run(
-        "UPDATE work SET final_requested=0,final_revision=NULL,final_cursor=0 WHERE id=1",
-      );
+      this.followNewAudio();
     });
     this.planners.delete(sid);
     this.writeManifest();
@@ -1056,9 +1085,53 @@ export class MeetingStore {
       unit.id,
     );
   }
+  /**
+   * Stops the remaining speech and minutes until the user continues or asks for new
+   * minutes. The recording and everything recognized so far stay, and answers that are
+   * still on their way are ignored. False when nothing was left to stop.
+   */
+  cancelProcessing(): boolean {
+    return this.transaction(() => {
+      const waiting = "state IN ('pending','retry','running') AND available_at<?";
+      const errors = this.rows(`SELECT error FROM units WHERE ${waiting}`, HELD);
+      if (!errors.length && !this.minutesBacklog) return false;
+      this.run(
+        `UPDATE units SET state='retry',generation=generation+1,attempts=0,available_at=?,error=NULL WHERE ${waiting}`,
+        HELD,
+        HELD,
+      );
+      this.run(
+        "UPDATE work SET state='idle',generation=generation+1,attempts=0,available_at=?,error=NULL WHERE state!='failed'",
+        HELD,
+      );
+      // Work given up earlier keeps its error, but must not restart by itself either.
+      for (const table of ["units", "work"])
+        this.run(`UPDATE ${table} SET available_at=? WHERE state='failed'`, HELD);
+      const shown = this.getMeta<{ error?: string }>("meeting")?.error;
+      if (
+        shown &&
+        errors.some((unit) => unit.error === shown) &&
+        !this.one("SELECT 1 FROM units WHERE error=?", shown)
+      )
+        this.updateMeeting({ error: null });
+      return true;
+    });
+  }
+  /** Releases what cancelProcessing stopped; failed minutes still need a retry. */
+  resumeProcessing() {
+    this.transaction(() => {
+      this.run(
+        "UPDATE units SET state='pending',attempts=0,available_at=0,error=NULL WHERE available_at=?",
+        HELD,
+      );
+      this.run("UPDATE work SET available_at=0 WHERE available_at=?", HELD);
+    });
+  }
+  /** Like the other retries, this leaves cancelled work alone. */
   retryTranscription() {
     this.run(
-      "UPDATE units SET state='pending',attempts=0,available_at=0,error=NULL WHERE state IN ('failed','retry')",
+      "UPDATE units SET state='pending',attempts=0,available_at=0,error=NULL WHERE state IN ('failed','retry') AND available_at<?",
+      HELD,
     );
     this.updateMeeting({ error: null });
   }
@@ -1067,16 +1140,18 @@ export class MeetingStore {
     // The limits of the server may have been raised, so start with a full batch again.
     this.batchGrowth = newBatchGrowth();
     this.run(
-      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL,batch_limit=? WHERE state!='running'",
+      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL,batch_limit=? WHERE state!='running' AND available_at<?",
       SUMMARY_BATCH,
+      HELD,
     );
   }
   retrySummary(): boolean {
     // Connection changes affect failed summaries only, never STT or completed cursors.
     this.batchGrowth = newBatchGrowth();
     const result = this.run(
-      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL,batch_limit=? WHERE state!='running' AND (state='failed' OR error IS NOT NULL OR attempts>0)",
+      "UPDATE work SET state='idle',attempts=0,available_at=0,error=NULL,batch_limit=? WHERE state!='running' AND available_at<? AND (state='failed' OR error IS NOT NULL OR attempts>0)",
       SUMMARY_BATCH,
+      HELD,
     );
     return Number(result.changes) > 0;
   }

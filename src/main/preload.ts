@@ -20,6 +20,7 @@ const bridge: MeetingDesktopBridge = {
   editItem: (...args) => invoke("editItem", ...args),
   requestSummary: (...args) => invoke("requestSummary", ...args),
   approveMeeting: (...args) => invoke("approveMeeting", ...args),
+  cancelProcessing: (id) => invoke("cancelProcessing", id),
   retryMeeting: (id) => invoke("retryMeeting", id),
   getAudioClip: (...args) => invoke("getAudioClip", ...args),
   saveSettings: (input) => invoke("saveSettings", input),

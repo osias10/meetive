@@ -21,11 +21,16 @@ export function ProcessingStatus({
   processing,
   waitingFor,
   withMinutes,
+  cancelling,
+  onCancel,
 }: {
   attachment: AttachmentProgress | null;
   processing?: MeetingProcessing;
   waitingFor: WaitingFor;
   withMinutes: boolean;
+  /** The request to stop is on its way. */
+  cancelling: boolean;
+  onCancel: () => void;
 }) {
   const [, setTick] = useState(0);
   const visible = Boolean(attachment || processing);
@@ -45,6 +50,7 @@ export function ProcessingStatus({
     ({ key }) => key !== "minutes" || withMinutes || view.step === "minutes",
   );
   const current = shown.findIndex(({ key }) => key === view.step);
+  const stopping = cancelling || attachment?.phase === "cancelling";
   return (
     <section
       className={`processing-status ${view.active ? "" : "is-waiting"}`}
@@ -69,6 +75,19 @@ export function ProcessingStatus({
             </li>
           ))}
         </ol>
+        <button
+          className="processing-cancel"
+          disabled={stopping}
+          onClick={onCancel}
+          title={
+            attachment
+              ? "첨부하던 파일을 버리고 첨부 전으로 돌아갑니다"
+              : "녹음과 지금까지의 결과는 남기고 처리를 멈춥니다"
+          }
+        >
+          <Icon name="close" size={12} />
+          {stopping ? "취소 중…" : attachment ? "첨부 취소" : "처리 취소"}
+        </button>
       </div>
       <div
         className={`processing-bar ${view.percent === null ? "indeterminate" : ""}`}

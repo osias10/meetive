@@ -170,6 +170,8 @@ function meetingStatus(
     return { label: "녹음 중단", color: "amber" };
   if (meeting.capture_state === "paused")
     return { label: "일시중지", color: "blue" };
+  if ((meeting.speech_cancelled || meeting.minutes_cancelled) && !processing)
+    return { label: "처리 취소됨", color: "muted" };
   if (processing?.speech)
     return processing.speech.state === "waiting"
       ? { label: "인식 대기", color: "muted" }
@@ -889,6 +891,21 @@ export default function App() {
     importController.current?.abort();
     setImportState((old) => (old ? { ...old, cancelling: true } : old));
   };
+  const cancelProcessing = () => {
+    if (!meeting) return;
+    void act("cancel-processing", async () => {
+      const stopped = await window.meetive.cancelProcessing(meeting.id);
+      await refresh();
+      if (!stopped) notify("이미 처리가 끝났습니다.");
+    });
+  };
+  const retryProcessing = () => {
+    if (!meeting) return;
+    void act("retry", async () => {
+      await window.meetive.retryMeeting(meeting.id);
+      await refresh();
+    });
+  };
   const playEvidence = (segment: TranscriptSegment) => {
     if (!detail) return;
     void act(`audio-${segment.id}`, async () => {
@@ -1042,6 +1059,16 @@ export default function App() {
     meeting?.transcription_state === "complete" &&
     meeting.total_samples > 0 &&
     !detail?.segments.length;
+  /** A recording shows its own progress; earlier cancelled speech has its notice later. */
+  const cancelled =
+    !isThisRecording &&
+    Boolean(meeting?.speech_cancelled || meeting?.minutes_cancelled);
+  /** Newer audio of the same meeting may still be recognized. */
+  const speechStopped =
+    !isThisRecording &&
+    Boolean(meeting?.speech_cancelled) &&
+    !processing?.speech &&
+    !isThisImporting;
   const attachment: AttachmentProgress | null =
     importState && importState.meetingId === meeting?.id
       ? {
@@ -1753,33 +1780,21 @@ export default function App() {
                         녹음 완료
                       </button>
                     )}
-                    {importState?.meetingId === meeting.id ? (
+                    {meeting.capture_state !== "stopped" && (
                       <button
-                        className="button subtle danger-text"
-                        disabled={importState.cancelling}
-                        onClick={cancelAudioImport}
-                        title={`${importState.files.join(", ")} 첨부 취소`}
+                        className="button secondary"
+                        disabled={
+                          Boolean(busy) ||
+                          Boolean(app.active_stream_id) ||
+                          anyImport ||
+                          deleting
+                        }
+                        onClick={() => audioFileInput.current?.click()}
+                        title="이미 녹음된 오디오 파일로 자막과 회의록을 만듭니다"
                       >
-                        <Icon name="close" size={14} />
-                        {importState.cancelling ? "취소 중…" : "첨부 취소"}
+                        <Icon name="upload" size={14} />
+                        오디오 파일 첨부
                       </button>
-                    ) : (
-                      meeting.capture_state !== "stopped" && (
-                        <button
-                          className="button secondary"
-                          disabled={
-                            Boolean(busy) ||
-                            Boolean(app.active_stream_id) ||
-                            anyImport ||
-                            deleting
-                          }
-                          onClick={() => audioFileInput.current?.click()}
-                          title="이미 녹음된 오디오 파일로 자막과 회의록을 만듭니다"
-                        >
-                          <Icon name="upload" size={14} />
-                          오디오 파일 첨부
-                        </button>
-                      )
                     )}
                     <input
                       ref={audioFileInput}
@@ -1815,12 +1830,19 @@ export default function App() {
               processing={processing}
               waitingFor={waitingFor}
               withMinutes={meeting.auto_summary || meeting.summary_requested}
+              cancelling={busy === "cancel-processing"}
+              onCancel={attachment ? cancelAudioImport : cancelProcessing}
             />
             <div
               className="meeting-notices"
               role="region"
               aria-label="회의 상태 안내"
               tabIndex={0}
+              // A notice may appear under the pointer in place of the cancel button;
+              // the second click of a double click must not press its button.
+              onClickCapture={(event) => {
+                if (event.detail > 1) event.stopPropagation();
+              }}
             >
               {importState?.meetingId === meeting.id &&
                 importState.files.length > 1 && (
@@ -1883,6 +1905,26 @@ export default function App() {
                   </button>
                 </div>
               )}
+              {cancelled && (
+                <div
+                  className="meeting-notice"
+                  role="status"
+                  aria-label="처리 취소됨"
+                >
+                  <Icon name="pause" size={16} />
+                  <span>
+                    {meeting.speech_cancelled && !speechStopped
+                      ? "이전에 취소한 구간은 인식하지 않은 채로 남아 있습니다."
+                      : meeting.speech_cancelled
+                        ? `음성 인식을 취소했습니다. 녹음${detail.segments.length ? "과 지금까지 인식한 대화는" : "은"} 그대로 보관되어 있습니다.`
+                        : "회의록 정리를 취소했습니다. 녹음과 대화 기록은 그대로 보관되어 있습니다."}
+                  </span>
+                  <button onClick={retryProcessing} disabled={busy === "retry"}>
+                    이어서 처리
+                    <Icon name="arrow" size={12} />
+                  </button>
+                </div>
+              )}
               {detailLost && !deleting && (
                 <div className="meeting-notice amber" role="alert">
                   <Icon name="alert" size={16} />
@@ -1892,7 +1934,9 @@ export default function App() {
                   </span>
                 </div>
               )}
-              {((!online && !inferenceSetupNeeded) ||
+              {((!online &&
+                !inferenceSetupNeeded &&
+                (!cancelled || processing)) ||
                 meeting.error ||
                 detail.gaps.length > 0) && (
                 <div
@@ -1912,20 +1956,16 @@ export default function App() {
                           ? "오프라인입니다. 녹음과 로컬 자막은 계속되며, 요약은 연결 후 진행됩니다."
                           : "오프라인입니다. 녹음은 보관되며, 서버 자막과 요약은 연결 후 진행됩니다.")}
                   </span>
-                  {(meeting.error || meeting.pending_units > 0) && (
-                    <button
-                      onClick={() =>
-                        void act("retry", async () => {
-                          await window.meetive.retryMeeting(meeting.id);
-                          await refresh();
-                        })
-                      }
-                      disabled={busy === "retry"}
-                    >
-                      다시 시도
-                      <Icon name="refresh" size={12} />
-                    </button>
-                  )}
+                  {(meeting.error || meeting.pending_units > 0) &&
+                    !cancelled && (
+                      <button
+                        onClick={retryProcessing}
+                        disabled={busy === "retry"}
+                      >
+                        다시 시도
+                        <Icon name="refresh" size={12} />
+                      </button>
+                    )}
                 </div>
               )}
               {isThisRecording &&
@@ -1962,6 +2002,8 @@ export default function App() {
                       ? `지연 인식 · ${meeting.pending_units}개 구간`
                       : meeting.transcription_state === "processing"
                         ? "자막 생성 중"
+                        : speechStopped
+                          ? `인식 취소됨 · ${meeting.pending_units}개 구간 남음`
                         : meeting.pending_units
                           ? `${meeting.pending_units}개 구간 대기`
                           : "PC에 저장됨"}
@@ -2006,7 +2048,9 @@ export default function App() {
                         <Icon name="mic" size={27} />
                       </span>
                       <h3>
-                        {inferenceSetupNeeded
+                        {speechStopped
+                          ? "음성 인식을 취소했어요"
+                          : inferenceSetupNeeded
                           ? "녹음은 보관하고, 자막은 준비 후에"
                           : isThisRecording
                             ? "이야기를 듣고 있어요"
@@ -2017,7 +2061,9 @@ export default function App() {
                                 : "대화가 여기에 기록돼요"}
                       </h3>
                       <p>
-                        {inferenceSetupNeeded
+                        {speechStopped
+                          ? "녹음은 보관되어 있어요. ‘이어서 처리’를 누르면 인식을 계속합니다."
+                          : inferenceSetupNeeded
                           ? "인식 설정을 마치면 보관된 음성으로 자막을 만듭니다."
                           : isThisRecording
                             ? meeting.stt_mode === "openai" &&
@@ -2370,6 +2416,8 @@ export default function App() {
                   <span>
                     {meeting.summary_state === "processing"
                       ? "정리 중…"
+                      : meeting.minutes_cancelled
+                        ? "정리 취소됨"
                       : meeting.summary_state === "stale"
                         ? "새 내용 반영 대기"
                         : "근거와 함께 확인하세요"}

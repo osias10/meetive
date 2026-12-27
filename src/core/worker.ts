@@ -478,6 +478,7 @@ async function transcribe(
       changed(s.meeting.id);
     }
   } catch (e) {
+    if (!preview && controller.signal.aborted) return;
     if (preview && e instanceof Error && e.message.includes("PREVIEW_UNAVAILABLE"))
       previewRejected = task.request.stream_id;
     if (!preview && !stopping && !detaching.has(s)) {
@@ -636,7 +637,7 @@ async function tickSummary() {
             };
         if (!stopping && !detaching.has(s)) s.acceptSummary(task, result);
       } catch (e) {
-        if (!stopping && !detaching.has(s)) {
+        if (!stopping && !detaching.has(s) && !ctrl.signal.aborted) {
           s.failSummary(
             task,
             readableError(e),
@@ -851,8 +852,26 @@ const methods: Record<string, (...args: any[]) => any> = {
     get(mid).approve(revision, partial);
     changed(mid);
   },
+  /** Stops recognition and minutes of stored audio; retryMeeting continues them. */
+  cancelProcessing: (mid: string) => {
+    const s = get(mid);
+    if (active?.store === s)
+      throw new Error("녹음 중에는 처리를 취소할 수 없습니다.");
+    if (importing?.store === s)
+      throw new Error("오디오 파일 첨부를 먼저 취소하세요.");
+    if (!s.cancelProcessing()) return false;
+    cancelCaptions(s);
+    for (const [controller, task] of controllers)
+      if (task.store === s) controller.abort();
+    progress.cancelled(s);
+    changed(mid);
+    return true;
+  },
   retryMeeting: (mid: string) => {
-    get(mid).retry();
+    const s = get(mid);
+    // A recording is retried for its own speech; an older backlog would go before it.
+    if (active?.store !== s) s.resumeProcessing();
+    s.retry();
     progress.minutesRequested(get(mid));
     summaryAt.delete(mid);
     changed(mid);

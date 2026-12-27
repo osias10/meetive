@@ -814,3 +814,210 @@ test("recovery drops queued units whose audio was lost in the crash", () => {
   while (recovered.meeting.pending_units) recognize(recovered);
   assert.equal(recovered.meeting.transcription_state, "complete");
 });
+
+const noChanges: SummaryResult = {
+  changes: [],
+  model_info: { engine: "test", model: "test", revision: "test" },
+};
+/** An attached recording cut into several parts of twenty seconds at most. */
+function attachParts(store: MeetingStore, parts = 3) {
+  const block = Buffer.alloc(20 * 32_000);
+  for (let i = 0; i < block.length / 2; i++)
+    block.writeInt16LE(Math.round(3000 * Math.sin(i * 0.2)), i * 2);
+  const sid = store.startImport();
+  for (let i = 0; i < parts; i++) store.appendImport(sid, block);
+  store.finishImport(sid);
+}
+
+test("cancelled speech stays stopped with its text until the user continues", () => {
+  const { store, root } = setup();
+  attachParts(store);
+  const parts = store.meeting.pending_units;
+  assert.ok(parts >= 3);
+  recognize(store, "첫 발언");
+  const running = store.claimUnit()!;
+  assert.equal(store.cancelProcessing(), true);
+  assert.equal(store.cancelProcessing(), false, "nothing is left to stop");
+
+  const stopped = (s: MeetingStore) => {
+    const { meeting, segments } = s.detail();
+    assert.equal(meeting.speech_cancelled, true);
+    assert.equal(meeting.minutes_cancelled, true, "the first part must not be summarized either");
+    assert.equal(meeting.pending_units, parts - 1);
+    assert.equal(meeting.transcription_state, "waiting", "neither delayed nor complete");
+    assert.equal(meeting.error, null);
+    assert.deepEqual(segments.map((segment) => segment.text), ["첫 발언"]);
+    assert.equal(s.speechBacklog.remaining, 0);
+    assert.equal(s.minutesBacklog, null);
+    assert.equal(s.claimUnit(), null);
+    assert.equal(s.prepareSummary(), null);
+  };
+  stopped(store);
+  // An answer that was already on its way, as a result or as an error.
+  assert.equal(store.acceptStt(running.request, {
+    type: "result", job_id: running.request.job_id,
+    attempt_generation: running.request.attempt_generation, segments: [],
+    model_info: { engine: "test", model: "test", revision: "test" },
+  }), false);
+  store.failUnit(running.request, "늦은 오류");
+  // Neither corrected settings nor a changed model continue what the user stopped.
+  store.retryTranscription();
+  store.retry();
+  assert.equal(store.retrySummary(), false);
+  stopped(store);
+  store.close();
+  const reopened = new MeetingStore(join(root, "meeting"));
+  fixtures.at(-1)!.store = reopened;
+  reopened.recover();
+  stopped(reopened);
+
+  reopened.resumeProcessing();
+  assert.equal(reopened.meeting.speech_cancelled, false);
+  assert.equal(reopened.meeting.minutes_cancelled, false);
+  for (let i = 1; i < parts; i++) recognize(reopened, `발언 ${i}`);
+  assert.equal(reopened.meeting.pending_units, 0);
+  assert.equal(reopened.detail().segments.length, parts);
+  assert.equal(reopened.acceptSummary(reopened.prepareSummary()!, noChanges), true);
+});
+
+test("cancelled minutes ignore a late answer and go on from the same place", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  const late = store.prepareSummary()!;
+  assert.equal(store.cancelProcessing(), true);
+  assert.equal(store.meeting.speech_cancelled, false);
+  assert.equal(store.meeting.minutes_cancelled, true);
+  assert.equal(store.meeting.summary_state, "stale");
+  assert.equal(store.acceptSummary(late, noChanges), false);
+  store.failSummary(late, "늦은 오류");
+  assert.equal(store.meeting.error, null);
+  const [segment] = store.detail().segments;
+  store.editSegment(segment!.id, segment!.revision, "고친 발언");
+  assert.equal(store.prepareSummary(), null, "a correction does not restart them");
+  store.resumeProcessing();
+  const task = store.prepareSummary()!;
+  assert.equal(task.request.segments[0]!.text, "고친 발언");
+  assert.equal(store.acceptSummary(task, noChanges), true);
+  assert.equal(store.meeting.minutes_cancelled, false);
+  assert.equal(store.cancelProcessing(), false, "finished work cannot be cancelled");
+});
+
+test("cancelled final minutes are completed when the user continues", () => {
+  const { store } = setup();
+  capture(store);
+  recognize(store);
+  assert.equal(store.acceptSummary(store.prepareSummary()!, noChanges), true);
+  store.requestSummary(true);
+  assert.ok(store.prepareSummary());
+  assert.equal(store.cancelProcessing(), true);
+  assert.equal(store.meeting.minutes_cancelled, true);
+  store.resumeProcessing();
+  const task = store.prepareSummary()!;
+  assert.equal(task.final, true);
+  assert.equal(store.acceptSummary(task, noChanges), true);
+  assert.equal(store.meeting.minutes_state, "review_ready");
+});
+
+test("minutes of the text so far can be requested while the rest stays cancelled", () => {
+  const { store } = setup();
+  attachParts(store);
+  recognize(store, "첫 발언");
+  store.cancelProcessing();
+  store.requestSummary(false);
+  assert.equal(store.acceptSummary(store.prepareSummary()!, noChanges), true);
+  assert.equal(store.meeting.minutes_cancelled, false);
+  assert.equal(store.meeting.speech_cancelled, true);
+  assert.equal(store.claimUnit(), null);
+  assert.throws(() => store.requestSummary(true), /누락된 구간/);
+  store.requestSummary(true, true);
+  assert.equal(store.acceptSummary(store.prepareSummary()!, noChanges), true);
+  assert.equal(store.detail().snapshots[0]!.partial, true);
+});
+
+test("a new recording is processed although earlier speech was cancelled", () => {
+  const { store } = setup();
+  const pcm = Buffer.alloc(16_000);
+  for (let j = 0; j < 8_000; j++) pcm.writeInt16LE(Math.round(2000 * Math.sin(j * 0.2)), j * 2);
+  const first = store.start();
+  for (let i = 0; i < 4; i++) store.append(first, pcm);
+  store.pause(first);
+  assert.equal(store.cancelProcessing(), true);
+  const second = store.start();
+  assert.equal(store.meeting.transcription_state, "processing");
+  for (let i = 0; i < 4; i++) store.append(second, pcm);
+  store.stop(second);
+  const { task } = recognize(store, "새 발언");
+  assert.equal(task.request.stream_id, second);
+  assert.equal(store.claimUnit(), null);
+  assert.equal(store.meeting.speech_cancelled, true);
+  assert.ok(store.prepareSummary(), "the new speech is summarized");
+});
+
+test("cancelling clears the error of the stopped retry only", () => {
+  const { store } = setup();
+  attachParts(store);
+  store.failUnit(store.claimUnit()!.request, "서버 연결 오류");
+  assert.equal(store.meeting.error, "서버 연결 오류");
+  store.cancelProcessing();
+  assert.equal(store.meeting.error, null);
+  store.resumeProcessing();
+  // A part given up for good keeps its message and needs an explicit retry.
+  store.db.exec("UPDATE units SET state='failed',attempts=3,error='인식 실패' WHERE id=(SELECT id FROM units ORDER BY start_sample LIMIT 1)");
+  store.setMeta("meeting", { ...store.getMeta<object>("meeting"), error: "인식 실패" });
+  store.db.exec("UPDATE units SET state='retry',error='인식 실패' WHERE id=(SELECT id FROM units ORDER BY start_sample LIMIT 1 OFFSET 1)");
+  store.cancelProcessing();
+  assert.equal(store.meeting.error, "인식 실패");
+  assert.equal(store.meeting.transcription_state, "error");
+});
+
+test("a bundle with cancelled work can be restored and continued", async () => {
+  const { store, root } = setup();
+  attachParts(store);
+  store.cancelProcessing();
+  const file = join(root, "cancelled.meetive.zip");
+  await exportBundle(store, file);
+  const restored = new MeetingStore(await importBundle(file, join(root, "restored"), new Set()));
+  try {
+    restored.recover();
+    assert.equal(restored.meeting.speech_cancelled, true);
+    restored.resumeProcessing();
+    assert.ok(restored.claimUnit());
+  } finally {
+    restored.close();
+  }
+});
+
+test("work that had failed before the cancel does not restart by itself either", () => {
+  const { store } = setup();
+  attachParts(store);
+  recognize(store, "첫 발언");
+  for (let i = 0; i < 3; i++) {
+    store.db.exec("UPDATE units SET available_at=0");
+    store.failUnit(store.claimUnit()!.request, "인식 실패");
+  }
+  store.db.exec("UPDATE work SET state='failed',attempts=3,error='요약 실패'");
+  assert.equal(store.cancelProcessing(), true);
+  store.retryTranscription();
+  assert.equal(store.retrySummary(), false);
+  store.retry();
+  assert.equal(store.claimUnit(), null);
+  assert.equal(store.prepareSummary(), null);
+  assert.equal(store.meeting.transcription_state, "error", "the failure stays visible");
+  assert.equal(store.meeting.error, "요약 실패");
+  store.resumeProcessing();
+  store.retry();
+  assert.ok(store.prepareSummary());
+  store.failUnit(store.claimUnit()!.request, "일시 오류");
+  assert.equal(store.meeting.transcription_state === "error", false, "all attempts are available again");
+});
+
+test("failed parts are not called cancelled when only the minutes were stopped", () => {
+  const { store } = setup();
+  attachParts(store);
+  recognize(store, "첫 발언");
+  store.db.exec("UPDATE units SET state='failed',attempts=3,error='인식 실패' WHERE state!='done'");
+  assert.equal(store.cancelProcessing(), true);
+  assert.equal(store.meeting.speech_cancelled, false);
+  assert.equal(store.meeting.minutes_cancelled, true);
+});

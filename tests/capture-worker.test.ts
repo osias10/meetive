@@ -708,3 +708,72 @@ test("one unreadable meeting does not hide the others, not even while it is reco
   assert.equal(state.active_stream_id, recorded.stream_id);
   await rpc("stopCapture", recorded.stream_id);
 });
+
+test("cancelling stops the running request of that meeting only, and continuing finishes it", async t => {
+  const served: string[] = [];
+  let hold = true;
+  const url = await sttServer(t, start => { served.push(start.stream_id); return spoken(start); }, start => hold && start.stream_id === target ? 1500 : 20);
+  let old: {id: string; sid: string; parts: number}[] = [];
+  let target = "";
+  const {rpc, notices} = await client(t, url, meetings => { old = backlog(meetings, ["first", "second"]); target = old[0]!.sid; });
+  const [first, second] = old as [typeof old[0], typeof old[0]];
+  await until(async () => (await rpc("getState")).processing[first.id]?.speech?.state === "running");
+  assert.equal(await rpc("cancelProcessing", first.id), true);
+  assert.equal(await rpc("cancelProcessing", first.id), false);
+  const state = await rpc("getState");
+  assert.equal(state.processing[first.id], undefined);
+  await until(async () => (await rpc("getMeeting", second.id)).meeting.pending_units === 0);
+  await new Promise(resolveWait => setTimeout(resolveWait, 1600));
+  let detail = await rpc("getMeeting", first.id);
+  assert.equal(detail.meeting.speech_cancelled, true);
+  assert.equal(detail.meeting.pending_units, first.parts);
+  assert.equal(detail.meeting.error, null, "stopping is not a failure");
+  assert.equal(detail.segments.length, 0, "the late answer is ignored");
+  // Corrected settings give failed work another chance, but not cancelled work.
+  await rpc("updateSettings", {apiKey: "other-key"});
+  await new Promise(resolveWait => setTimeout(resolveWait, 600));
+  assert.equal((await rpc("getState")).processing[first.id], undefined);
+  hold = false;
+  await rpc("retryMeeting", first.id);
+  assert.ok((await rpc("getState")).processing[first.id]?.speech);
+  await until(async () => (await rpc("getMeeting", first.id)).meeting.pending_units === 0);
+  detail = await rpc("getMeeting", first.id);
+  assert.equal(detail.segments.length, first.parts, "every part exactly once");
+  assert.equal(detail.meeting.speech_cancelled, false);
+  assert.deepEqual(notices, []);
+});
+
+test("a recording or an attachment is not stopped by cancelling the processing", async t => {
+  const {rpc} = await client(t);
+  const mid = (await rpc("createMeeting", create("live"))).meeting.id;
+  assert.equal(await rpc("cancelProcessing", mid), false);
+  const attached = await rpc("startImport", mid);
+  await assert.rejects(rpc("cancelProcessing", mid), /첨부를 먼저 취소/);
+  await rpc("cancelImport", attached.stream_id);
+  const {stream_id} = await rpc("startCapture", mid);
+  await assert.rejects(rpc("cancelProcessing", mid), /녹음 중/);
+  await rpc("appendPcm", stream_id, speech());
+  await rpc("stopCapture", stream_id);
+});
+
+test("retrying during a recording leaves the cancelled speech of the same meeting alone", async t => {
+  const served: string[] = [];
+  const url = await sttServer(t, start => { served.push(start.stream_id); return spoken(start); }, start => start.stream_id === earlier ? 60_000 : 20);
+  let earlier = "";
+  const {rpc} = await client(t, url);
+  const mid = (await rpc("createMeeting", create("resumed", "server"))).meeting.id;
+  earlier = (await rpc("startCapture", mid)).stream_id;
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", earlier, speech(i < 4));
+  await rpc("pauseCapture", earlier);
+  await until(async () => (await rpc("getState")).processing[mid]?.speech);
+  assert.equal(await rpc("cancelProcessing", mid), true);
+  const held = (await rpc("getMeeting", mid)).meeting.pending_units;
+  const {stream_id} = await rpc("startCapture", mid);
+  await rpc("retryMeeting", mid);
+  for (let i = 0; i < 6; i++) await rpc("appendPcm", stream_id, speech(i < 4));
+  await rpc("stopCapture", stream_id);
+  await until(async () => (await rpc("getMeeting", mid)).meeting.pending_units === held);
+  const {meeting, segments} = await rpc("getMeeting", mid);
+  assert.equal(meeting.speech_cancelled, true);
+  assert.ok(segments.length && segments.every((segment: {stream_id: string}) => segment.stream_id === stream_id));
+});

@@ -362,3 +362,29 @@ test("empty final minutes need no summary server and unrelated gateway changes p
   assert.equal(finished.meeting.minutes_state, "review_ready");
   assert.equal(f.chats().length, 1);
 });
+
+test("cancelling drops the running minutes request, and only the user continues it", async (t) => {
+  const f = await fixture(t);
+  await f.tick(0);
+  const { response } = await f.chat(0);
+  const closed = once(response, "close");
+  assert.equal(await f.rpc("cancelProcessing", f.mid), true);
+  await closed;
+  let meeting = (await f.rpc("getMeeting", f.mid)).meeting;
+  assert.equal(meeting.minutes_cancelled, true);
+  assert.equal(meeting.summary_state, "stale");
+  assert.equal(meeting.error, null, "stopping is not a failure");
+  await f.edit("취소한 뒤 고친 발언");
+  await f.rpc("updateSettings", { vllmModel: "new-model" });
+  await f.tick(700_000);
+  await f.tick(1_400_000);
+  assert.equal(f.chats().length, 1);
+  await f.rpc("retryMeeting", f.mid);
+  assert.ok((await f.rpc("getState")).processing[f.mid]?.minutes);
+  await f.tick(1_400_001);
+  assert.match(JSON.stringify((await f.chat(1)).body), /취소한 뒤 고친 발언/);
+  await f.answer(1);
+  meeting = (await f.rpc("getMeeting", f.mid)).meeting;
+  assert.equal(meeting.minutes_cancelled, false);
+  assert.equal(meeting.summary_state, "current");
+});
